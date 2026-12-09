@@ -130,14 +130,10 @@ def callback():
             db.session.add(user)
             db.session.commit()
 
-        # Generate new session ID and invalidate other sessions
-        new_session_id = user.generate_new_session()
-        
+        # New independent session for THIS browser; other browsers' sessions are untouched.
         login_user(user)
-        
-        # Store session ID in Flask session for validation
-        from flask import session
-        session['user_session_id'] = new_session_id
+        import sessions as session_store
+        session_store.start_session(user, request.headers.get('User-Agent', ''))
 
         flash("Successfully logged in!", "success")
         return redirect(url_for("index"))
@@ -149,15 +145,10 @@ def callback():
 @google_auth.route("/logout")
 @login_required
 def logout():
-    # Invalidate user's session
+    # Revoke only this browser's session.
     from flask_login import current_user
-    from flask import session
-    if current_user.is_authenticated:
-        current_user.invalidate_session()
-    
-    # Clear Flask session
-    session.pop('user_session_id', None)
-    
+    import sessions as session_store
+    session_store.revoke_current(current_user.id)
     logout_user()
     flash('You have been logged out successfully.', 'info')
     return redirect(url_for("login"))

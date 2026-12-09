@@ -67,7 +67,7 @@ if os.environ.get('RAILWAY_ENVIRONMENT_NAME'):
             "client_encoding": "utf8",
             "application_name": "timeblocker_railway",
             "connect_timeout": 5,
-            "options": "-c default_transaction_isolation=read_committed"
+            "options": "-c default_transaction_isolation=read\\ committed"
         },
         "echo": False,
     }
@@ -83,7 +83,7 @@ else:
             "client_encoding": "utf8",
             "application_name": "timeblocker_replit",
             "connect_timeout": 10,
-            "options": "-c default_transaction_isolation=read_committed"
+            "options": "-c default_transaction_isolation=read\\ committed"
         },
         "echo": False,
     }
@@ -95,7 +95,10 @@ from models import db
 db.init_app(app)
 
 # Import model classes after db initialization
-from models import User, DailyPlan, Priority, TimeBlock, Category, Task, DayTemplate, Role, TaskComment
+from models import User, DailyPlan, Priority, TimeBlock, Category, Task, DayTemplate, Role, TaskComment, UserSession, NOTES_MAX_LENGTH
+import sessions as session_store
+import plan_sync
+import rescuetime
 
 login_manager = LoginManager()
 login_manager.init_app(app)
@@ -105,7 +108,12 @@ login_manager.login_view = 'login'
 init_cache(app)
 
 # Set session lifetime (8 hours) for better user experience
-app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=8)
+# The browser cookie lives as long as the longest server-side session; real expiry is enforced
+# server-side per session (see sessions.py), so each browser expires/revokes independently.
+app.config['PERMANENT_SESSION_LIFETIME'] = session_store.ABSOLUTE_LIFETIME
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['SESSION_COOKIE_SECURE'] = bool(os.environ.get('RAILWAY_ENVIRONMENT_NAME'))
 
 COMMON_PROBE_PREFIXES = (
     '/wp-',
@@ -224,17 +232,14 @@ def bad_gateway(error):
 
 @app.before_request
 def session_management():
-    # Marks the user's session as active to prevent premature disconnect
+    """Each browser has its own server-side session; others are unaffected by this one's expiry/logout."""
     if current_user.is_authenticated:
-        session.modified = True
-        
-        # Check if this session is still valid (single session enforcement)
-        user_session_id = session.get('user_session_id')
-        if not user_session_id or not current_user.is_session_valid(user_session_id):
-            # Session is invalid, log out the user
-            from flask_login import logout_user
+        if not session_store.validate_and_touch(current_user.id):
             logout_user()
-            flash('You have been logged out because you logged in from another location.', 'info')
+            session.pop(session_store.SESSION_KEY, None)
+            if request.path.startswith('/api/') or wants_json_response():
+                return jsonify({'error': 'Session expired or revoked. Please sign in again.'}), 401
+            flash('Your session has expired. Please sign in again.', 'info')
             return redirect(url_for('login'))
 
 # Ensure database connections are properly closed after each request
@@ -351,7 +356,8 @@ def index():
                 'start_time': block.start_time.strftime('%H:%M'),
                 'task_id': block.task_id,
                 'completed': block.completed,
-                'notes': block.notes
+                'notes': block.notes,
+                'source': block.source or 'manual'
             })
 
             if block.task_id:
@@ -389,7 +395,10 @@ def index():
                          day_end=day_end,
                          all_open_tasks=all_open_tasks,
                          all_roles=all_roles,
-                         today=date)
+                         today=date,
+                         plan_snapshot=plan_sync.snapshot(daily_plan),
+                         notes_max=NOTES_MAX_LENGTH,
+                         rescuetime_configured=bool(os.environ.get('RESCUETIME_API_KEY')))
 
 @app.route('/login')
 def login():
@@ -902,109 +911,190 @@ def restore_today_plan():
 @app.route('/api/daily-plan', methods=['POST'])
 @login_required
 def save_daily_plan():
-    """Update user's daily plan with conflict detection."""
-    data = request.json
-    # Convert date to Pacific time
-    date = datetime.strptime(data['date'], '%Y-%m-%d').date()
-
-    daily_plan = DailyPlan.query.filter_by(
-        user_id=current_user.id,
-        date=date
-    ).first()
-    
-    # Check for conflicts if plan exists (but not for auto-save operations)
-    if daily_plan and 'last_update_check' in data and not data.get('auto_save', False):
-        last_check = datetime.fromisoformat(data['last_update_check'].replace('Z', '+00:00'))
-        # Make both datetimes timezone-aware for comparison
-        if daily_plan.updated_at.replace(tzinfo=last_check.tzinfo if last_check.tzinfo else None) > last_check:
-            return jsonify({
-                'success': False,
-                'conflict': True,
-                'message': 'Data was modified on another device. Please refresh to see latest changes.',
-                'server_updated_at': daily_plan.updated_at.isoformat()
-            }), 409
-
-    if not daily_plan:
-        daily_plan = DailyPlan(user_id=current_user.id, date=date)
-        db.session.add(daily_plan)
-
-    # Update basic fields only if provided
-    if 'productivity_rating' in data:
-        daily_plan.productivity_rating = data.get('productivity_rating')
-    if 'brain_dump' in data:
-        daily_plan.brain_dump = data.get('brain_dump')
-    if 'pto_hours' in data:
-        daily_plan.pto_hours = float(data.get('pto_hours', 0))
-
-    # Handle priorities - preserve existing ones if this is just carrying over incomplete priorities
-    if data.get('priorities'):
-        existing_priorities = {p.content.strip(): p for p in daily_plan.priorities}
-        # Only delete existing priorities if we're doing a full save, not when carrying over
-        if len(data.get('time_blocks', [])) > 0:  # Full save
-            Priority.query.filter_by(daily_plan_id=daily_plan.id).delete()
-            existing_priorities = {}
-
-        # Add new priorities
-        for i, priority_data in enumerate(data.get('priorities', [])):
-            content = priority_data.get('content', '').strip()
-            if content and content not in existing_priorities:
-                priority = Priority(
-                    daily_plan_id=daily_plan.id,
-                    content=content,
-                    order=len(existing_priorities) + i,
-                    completed=priority_data.get('completed', False)
-                )
-                db.session.add(priority)
-
-    # Handle time blocks - only update if explicitly provided with data
-    if data.get('time_blocks'):
-        TimeBlock.query.filter_by(daily_plan_id=daily_plan.id).delete()
-        assigned_task_ids = {
-            block_data.get('task_id')
-            for block_data in data.get('time_blocks', [])
-            if block_data.get('task_id')
-        }
-        tasks_by_id = {}
-        if assigned_task_ids:
-            tasks = Task.query.filter(Task.id.in_(assigned_task_ids)).all()
-            tasks_by_id = {task.id: task for task in tasks}
-
-        for block_data in data.get('time_blocks', []):
-            # Validate that both start_time and end_time exist
-            if not block_data.get('start_time') or not block_data.get('end_time'):
-                logger.warning(f"Skipping time block with missing time data: {block_data}")
-                continue
-                
-            try:
-                time_block = TimeBlock(
-                    daily_plan_id=daily_plan.id,
-                    start_time=datetime.strptime(block_data['start_time'], '%H:%M').time(),
-                    end_time=datetime.strptime(block_data['end_time'], '%H:%M').time(),
-                    task_id=block_data.get('task_id'),
-                    completed=block_data.get('completed', False),
-                    notes=block_data.get('notes', '')[:15]  # Ensure notes don't exceed 15 chars
-                )
-                db.session.add(time_block)
-                
-                # Update task usage statistics when a task is assigned to a time block
-                if block_data.get('task_id'):
-                    task = tasks_by_id.get(block_data['task_id'])
-                    if task:
-                        task.usage_count = (task.usage_count or 0) + 1
-                        task.last_used = datetime.utcnow()
-            except (ValueError, KeyError) as e:
-                logger.error(f"Error processing time block {block_data}: {str(e)}")
-                continue
-
-
+    """Revision-checked save of only the blocks/fields the client changed (see plan_sync.py)."""
+    data = request.get_json(silent=True) or {}
     try:
-        db.session.commit()
-        last_saved = datetime.now(pacific_tz).strftime('%Y-%m-%d %H:%M:%S')
-        return jsonify({'status': 'success', 'last_saved': last_saved})
-    except Exception as e:
+        date = datetime.strptime(data.get('date', ''), '%Y-%m-%d').date()
+    except ValueError:
+        return jsonify({'error': 'Invalid or missing date'}), 400
+    try:
+        result, status = plan_sync.apply_save(current_user.id, date, data)
+    except plan_sync.SaveError as e:
         db.session.rollback()
-        logger.error(f"Error saving daily plan: {str(e)}")
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': str(e)}), e.status
+    except Exception:
+        db.session.rollback()
+        logger.exception("Error saving daily plan")
+        return jsonify({'error': 'Failed to save'}), 500
+    result['last_saved'] = datetime.now(pacific_tz).strftime('%Y-%m-%d %H:%M:%S')
+    return jsonify(result), status
+
+
+@app.route('/api/daily-plan/carry-over', methods=['POST'])
+@login_required
+def carry_over_priorities():
+    """Append incomplete priorities to another day without touching anything else there."""
+    data = request.get_json(silent=True) or {}
+    try:
+        date = datetime.strptime(data.get('date', ''), '%Y-%m-%d').date()
+    except ValueError:
+        return jsonify({'error': 'Invalid or missing date'}), 400
+    try:
+        plan = plan_sync.get_or_create_plan(current_user.id, date)
+        have = {p.content.strip() for p in plan.priorities}
+        order = len(plan.priorities)
+        added = 0
+        for p in data.get('priorities') or []:
+            c = (p.get('content') or '').strip()[:200]
+            if c and c not in have:
+                db.session.add(Priority(daily_plan_id=plan.id, content=c, order=order, completed=False))
+                have.add(c); order += 1; added += 1
+        db.session.flush()
+        if added:
+            plan_sync.bump_revision(plan, plan.revision or 0)
+        db.session.commit()
+        return jsonify({'status': 'success', 'added': added})
+    except Exception:
+        db.session.rollback()
+        logger.exception('carry-over failed')
+        return jsonify({'error': 'Failed to carry over priorities'}), 500
+
+
+# ---------------------------------------------------------------- RescueTime import (on demand)
+
+@app.route('/api/import/rescuetime/preview', methods=['POST'])
+@login_required
+def rescuetime_preview():
+    """Preview only: reads RescueTime (or an uploaded CSV export), writes nothing."""
+    try:
+        if request.files.get('csv'):
+            day = datetime.strptime(request.form.get('date', ''), '%Y-%m-%d').date()
+            headers, rows = rescuetime.parse_csv(request.files['csv'].read(rescuetime.MAX_CSV_BYTES + 1).decode('utf-8-sig', 'replace'))
+        else:
+            body = request.get_json(silent=True) or {}
+            day = datetime.strptime(body.get('date', ''), '%Y-%m-%d').date()
+            headers, rows = rescuetime.fetch_rows(day)
+        return jsonify({'success': True, 'preview': rescuetime.build_preview(current_user.id, day, headers, rows)})
+    except ValueError:
+        return jsonify({'success': False, 'error': 'Choose a valid date.'}), 400
+    except rescuetime.ImportError_ as e:
+        return jsonify({'success': False, 'error': str(e)}), 502
+    except Exception:
+        logger.exception('RescueTime preview failed')
+        return jsonify({'success': False, 'error': 'Import preview failed.'}), 500
+
+
+@app.route('/api/import/rescuetime/apply', methods=['POST'])
+@login_required
+def rescuetime_apply():
+    """Write the selected slots into blank slots only; never overwrites; re-running adds nothing."""
+    body = request.get_json(silent=True) or {}
+    try:
+        day = datetime.strptime(body.get('date', ''), '%Y-%m-%d').date()
+        result = rescuetime.apply_import(current_user.id, day, body.get('items') or [])
+        snap = plan_sync.snapshot(DailyPlan.query.filter_by(user_id=current_user.id, date=day).first())
+        return jsonify({'success': True, **result, 'blocks': snap['blocks']})
+    except ValueError:
+        return jsonify({'success': False, 'error': 'Choose a valid date.'}), 400
+    except plan_sync.SaveError as e:
+        db.session.rollback()
+        return jsonify({'success': False, 'error': str(e)}), e.status
+    except Exception:
+        db.session.rollback()
+        logger.exception('RescueTime apply failed')
+        return jsonify({'success': False, 'error': 'Import failed.'}), 500
+
+
+# ---------------------------------------------------------------- sessions (per-browser, revocable)
+
+@app.route('/api/sessions', methods=['GET'])
+@login_required
+def list_sessions():
+    cur = session_store.current_session_row(current_user.id)
+    return jsonify({'sessions': [{
+        'id': r.id, 'label': r.label, 'created_at': r.created_at.isoformat() + 'Z',
+        'last_seen_at': r.last_seen_at.isoformat() + 'Z', 'expires_at': r.expires_at.isoformat() + 'Z',
+        'current': bool(cur and cur.id == r.id)} for r in session_store.list_active(current_user.id)]})
+
+
+@app.route('/api/sessions/<int:session_id>/revoke', methods=['POST'])
+@login_required
+def revoke_session(session_id):
+    if not session_store.revoke_by_id(current_user.id, session_id):
+        return jsonify({'error': 'Session not found'}), 404
+    return jsonify({'success': True})
+
+# Personal targets for this work log (not payroll). Informational only; nothing fills time to meet them.
+WEEKLY_TARGET_HOURS = 30
+ROLLING_30_TARGET_HOURS = 130
+
+
+def _normalize_note(note):
+    return ' '.join((note or '').split())
+
+
+def build_summary_overview(user_id, today, period_start):
+    """Week-to-date, last 7 days, last 30 days (+targets), top categories and project notes.
+
+    Hours = 15 minutes per block that has a task. Blocks imported from RescueTime are counted
+    in the totals but also reported separately as ESTIMATES. PTO is reported separately and is
+    never added to logged hours.
+    """
+    week_start = today - timedelta(days=today.weekday())          # Monday (Pacific)
+    last7_start = today - timedelta(days=6)
+    last30_start = today - timedelta(days=29)
+    earliest = min(week_start, last7_start, last30_start, period_start)
+
+    rows = db.session.query(
+        DailyPlan.date, TimeBlock.notes, TimeBlock.source, Task.id, Task.title,
+        Category.id, Category.name, Category.color
+    ).join(TimeBlock, TimeBlock.daily_plan_id == DailyPlan.id
+    ).join(Task, Task.id == TimeBlock.task_id
+    ).join(Category, Category.id == Task.category_id
+    ).filter(DailyPlan.user_id == user_id, Task.user_id == user_id,
+             DailyPlan.date >= earliest, DailyPlan.date <= today).all()
+
+    windows = {'week_to_date': (week_start, today), 'last_7': (last7_start, today),
+               'last_30': (last30_start, today), 'period': (period_start, today)}
+    totals = {k: {'minutes': 0, 'imported_minutes': 0} for k in windows}
+    cats, notes = {}, {}
+    for d, note, source, tid, ttitle, cid, cname, ccolor in rows:
+        imported = (source == 'rescuetime')
+        for k, (a, b) in windows.items():
+            if a <= d <= b:
+                totals[k]['minutes'] += 15
+                if imported:
+                    totals[k]['imported_minutes'] += 15
+        if period_start <= d <= today:
+            c = cats.setdefault(cid, {'name': cname, 'color': ccolor, 'minutes': 0, 'imported_minutes': 0})
+            c['minutes'] += 15
+            c['imported_minutes'] += 15 if imported else 0
+            n = _normalize_note(note)
+            if n:
+                e = notes.setdefault(n.lower(), {'note': n, 'minutes': 0, 'imported_minutes': 0,
+                                                 'category': cname, 'color': ccolor})
+                e['minutes'] += 15
+                e['imported_minutes'] += 15 if imported else 0
+
+    pto = {}
+    for k, (a, b) in windows.items():
+        pto[k] = float(db.session.query(db.func.coalesce(db.func.sum(DailyPlan.pto_hours), 0)).filter(
+            DailyPlan.user_id == user_id, DailyPlan.date >= a, DailyPlan.date <= b).scalar() or 0)
+
+    def hrs(m):
+        return round(m / 60, 2)
+
+    overview = {
+        'week_start': week_start, 'today': today, 'last7_start': last7_start, 'last30_start': last30_start,
+        'weekly_target': WEEKLY_TARGET_HOURS, 'rolling_target': ROLLING_30_TARGET_HOURS,
+        'windows': {k: {'hours': hrs(v['minutes']), 'imported_hours': hrs(v['imported_minutes']),
+                        'manual_hours': hrs(v['minutes'] - v['imported_minutes']), 'pto_hours': pto[k]}
+                    for k, v in totals.items()},
+    }
+    top_categories = sorted(cats.values(), key=lambda c: -c['minutes'])[:8]
+    top_notes = sorted(notes.values(), key=lambda n: -n['minutes'])[:12]
+    return overview, top_categories, top_notes
+
 
 @app.route('/summary')
 @login_required
@@ -1131,7 +1221,10 @@ def summary():
                 'total_minutes': weekly_data[week_start]['total_minutes']
             })
 
+    overview, top_categories, top_notes = build_summary_overview(current_user.id, end_date, start_date)
+
     return render_template('summary.html',
+                         overview=overview, top_categories=top_categories, top_notes=top_notes,
                          days=days,
                          start_date=start_date,
                          end_date=end_date,
@@ -1279,7 +1372,8 @@ def apply_template():
         daily_plan = DailyPlan(user_id=current_user.id, date=date)
         db.session.add(daily_plan)
 
-    # Clear existing priorities and time blocks
+    db.session.flush()
+    # Clear existing priorities and time blocks (explicit, confirmed user action)
     Priority.query.filter_by(daily_plan_id=daily_plan.id).delete()
     TimeBlock.query.filter_by(daily_plan_id=daily_plan.id).delete()
 
@@ -1303,11 +1397,13 @@ def apply_template():
                 end_time=datetime.strptime(block_data['end_time'], '%H:%M').time(),
                 task_id=block_data.get('task_id'),
                 completed=False,  # Start fresh with uncompleted blocks
-                notes=block_data.get('notes', '')[:15]  # Maintain the 15-char limit
+                notes=(block_data.get('notes') or '')[:NOTES_MAX_LENGTH]
             )
             db.session.add(time_block)
 
     try:
+        db.session.flush()
+        plan_sync.bump_revision(daily_plan, daily_plan.revision or 0)  # stale tabs must now conflict
         db.session.commit()
         return jsonify({'message': 'Template applied successfully'}), 200
     except Exception as e:
@@ -1823,10 +1919,13 @@ def admin_dashboard():
         return redirect(url_for('index'))
     return render_template('admin_dashboard.html')
 
+import schema_migrations
+with app.app_context():
+    schema_migrations.run(db, NOTES_MAX_LENGTH)
+
 if __name__ == '__main__':
     with app.app_context():
-        db.create_all()
-        print("✅ Database tables created successfully")
+        print("✅ Database ready")
     app.run(debug=False)
 
 @app.route('/analytics')

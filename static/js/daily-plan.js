@@ -322,88 +322,22 @@ let lastConflictWarningTime = 0;
 const CONFLICT_WARNING_COOLDOWN = 60 * 60 * 1000;
 
 function setupConflictDetection() {
-    setInterval(() => {
-        checkForConflicts();
-    }, 300000);
+    // Conflicts are now detected precisely by the server on save (revision + per-block base values).
 }
 
-const MAX_RETRIES = 3;
-const BASE_RETRY_DELAY = 2000;
-
+// Autosave now goes through PlanSync (revision-checked, changed blocks only).
 async function autoSaveData() {
-    if (!window.hasUnsavedChanges) {
+    if (!window.hasUnsavedChanges || typeof window.saveTimeblockData !== 'function') {
         return;
     }
-
-    let retries = 0;
-
-    while (retries <= MAX_RETRIES) {
-        try {
-            const date = document.getElementById('datePicker').value;
-            const priorities = [...document.querySelectorAll('.priority-input')].map((input, index) => ({
-                content: input.value,
-                completed: input.classList.contains('completed'),
-                order: index
-            })).filter(p => p.content.trim());
-
-            const timeBlocks = [...document.querySelectorAll('.time-block')].map(block => {
-                const taskSelect = block.querySelector('.task-select');
-                const notesInput = block.querySelector('.task-notes');
-                const checkbox = block.querySelector('.time-block-checkbox');
-
-                return {
-                    start_time: block.dataset.time,
-                    end_time: addMinutesDP(block.dataset.time, 15),
-                    task_id: taskSelect?.value || null,
-                    notes: notesInput?.value || '',
-                    completed: checkbox?.checked || false
-                };
-            });
-
-            const brainDump = document.getElementById('brainDump').value;
-            const ratingInputs = document.querySelectorAll('input[name="rating"]:checked');
-            const productivityRating = ratingInputs.length > 0 ? parseInt(ratingInputs[0].value) : null;
-
-            const response = await fetch('/api/daily-plan', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    date: date,
-                    priorities: priorities,
-                    time_blocks: timeBlocks,
-                    brain_dump: brainDump,
-                    productivity_rating: productivityRating,
-                    last_update_check: lastUpdateCheck,
-                    auto_save: true
-                })
-            });
-
-            const result = await response.json();
-
-            if (result.success) {
-                lastUpdateCheck = new Date().toISOString();
-                showAutoSaveIndicator('✓ Auto-saved');
-                window.hasUnsavedChanges = false;
-                return;
-            } else if (result.conflict) {
-                showConflictWarning();
-                return;
-            } else {
-                throw new Error(result.error || 'Save failed');
-            }
-        } catch (error) {
-            retries++;
-            if (retries > MAX_RETRIES) {
-                console.error('Auto-save failed after retries:', error);
-                showAutoSaveIndicator('⚠ Save failed', 'warning');
-                return;
-            }
-            const delay = BASE_RETRY_DELAY * Math.pow(2, retries - 1);
-            console.warn(`Auto-save retry ${retries}/${MAX_RETRIES} in ${delay}ms`);
-            await new Promise(resolve => setTimeout(resolve, delay));
+    try {
+        const result = await window.saveTimeblockData();
+        if (result && result.status === 'success' && !result.noop) {
+            showAutoSaveIndicator('✓ Auto-saved');
         }
+    } catch (error) {
+        console.error('Auto-save failed:', error);
+        showAutoSaveIndicator('⚠ Save failed', 'warning');
     }
 }
 window.autoSaveData = autoSaveData;
@@ -708,6 +642,7 @@ async function restoreBackup(backupIndex) {
             const recoveryModalInstance = bootstrap.Modal.getInstance(recoveryModalEl);
             if (recoveryModalInstance) recoveryModalInstance.hide();
 
+            window.hasUnsavedChanges = true;
             await autoSaveData();
 
             alert(`Data restored from ${backup.date}. Your plan has been automatically saved.`);

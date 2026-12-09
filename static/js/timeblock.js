@@ -2,7 +2,6 @@ let hasUnsavedChanges = false;
 let autoSaveTimeout;
 const AUTO_SAVE_DELAY = 3000; // 3-second delay after last change
 window.hasUnsavedChanges = hasUnsavedChanges;
-window.saveTimeblockData = null;
 
 // Update current time display
 function updateCurrentTime() {
@@ -61,11 +60,12 @@ function triggerAutoSave() {
             if (typeof window.saveTimeblockData !== 'function') {
                 throw new Error('Save function is not available');
             }
-            await window.saveTimeblockData();
-            hideSavingIndicator();
-            hasUnsavedChanges = false;
-            window.hasUnsavedChanges = false;
-            toggleSaveButton(false);
+            const result = await window.saveTimeblockData();
+            if (result && (result.status === 'conflict' || result.status === 'queued')) {
+                return; // unsaved edits stay on screen; PlanSync shows what to do
+            }
+            hasUnsavedChanges = !!window.hasUnsavedChanges;
+            toggleSaveButton(hasUnsavedChanges);
         } catch (error) {
             console.error('Auto-save failed:', error);
         }
@@ -393,61 +393,25 @@ document.addEventListener('DOMContentLoaded', function () {
                 completed: input.classList.contains('completed')
             }));
 
-            // Get the next day's date
-            const nextDate = new Date(currentDate);
-            nextDate.setDate(nextDate.getDate() + 1);
-            const nextDateStr = nextDate.toISOString().split('T')[0];
+            // Next day (computed in UTC so the browser's time zone can't shift the date)
+            const [y, m, d] = currentDate.split('-').map(Number);
+            const nextDateStr = new Date(Date.UTC(y, m - 1, d + 1)).toISOString().split('T')[0];
 
             try {
-                // First, save current day's data
-                await saveData();
-
-                // Then fetch next day's existing data (if any)
-                const nextDayResponse = await fetch('/api/daily-plan', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                    },
-                    body: JSON.stringify({
-                        date: nextDateStr,
-                        priorities: [], // Initially empty to just check if the day exists
-                        time_blocks: [],
-                        productivity_rating: 0,
-                        brain_dump: ''
-                    })
-                });
-
-                if (!nextDayResponse.ok) {
-                    throw new Error('Failed to check next day\'s data');
+                const saved = await saveData();
+                if (saved && saved.status === 'conflict') {
+                    return; // resolve the conflict first; day is not closed
                 }
-
-                // Get incomplete priorities from current day
-                const incompletePriorities = priorities.filter(p => !p.completed && p.content.trim());
-
-                // Prepare data for the next day, keeping any existing data
-                const nextDayData = {
-                    date: nextDateStr,
-                    priorities: incompletePriorities, // Only add incomplete priorities
-                    time_blocks: [], // Don't modify existing time blocks
-                    productivity_rating: 0,
-                    brain_dump: ''
-                };
-
-                // Save the next day's data
-                const response = await fetch('/api/daily-plan', {
+                const incomplete = priorities.filter(p => !p.completed && p.content.trim());
+                const response = await fetch('/api/daily-plan/carry-over', {
                     method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                    },
-                    body: JSON.stringify(nextDayData)
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ date: nextDateStr, priorities: incomplete })
                 });
-
-                if (response.ok) {
-                    // Navigate to the next day
-                    window.location.href = `/?date=${nextDateStr}`;
-                } else {
+                if (!response.ok) {
                     throw new Error('Failed to create next day\'s plan');
                 }
+                window.location.href = `/?date=${nextDateStr}`;
             } catch (error) {
                 console.error('Error closing day:', error);
                 alert('Failed to close day and create next day\'s plan. Please try again.');
@@ -573,100 +537,15 @@ document.addEventListener('DOMContentLoaded', function () {
             }
         }
 
-        // Update the existing saveData function to properly call updateTimeTotals
+        // Saving is delegated to PlanSync (plan-sync.js): revision-checked, changed blocks only.
         async function saveData() {
-            showSavingIndicator();
-
-            const date = document.getElementById('datePicker').value;
-            const priorities = [...document.querySelectorAll('.priority-input')].map(input => ({
-                content: input.value,
-                completed: input.classList.contains('completed')
-            }));
-
-            // Collect regular time blocks
-            const regularTimeBlocks = [...document.querySelectorAll('.time-block:not(.flexible-time-block)')].map(block => {
-                const taskSelect = block.querySelector('.task-select');
-                const taskId = taskSelect.value;
-
-                // Only skip if task_id is explicitly "new"
-                // Keep blocks that have no task (null/empty) or valid task_id
-                if (taskId === "new") {
-                    console.log('Skipping block with "new" task_id:', block.dataset.time);
-                    return null;
-                }
-
-                // Preserve the block if it has a valid task_id or is empty
-                const blockData = {
-                    start_time: block.dataset.time,
-                    end_time: addMinutes(block.dataset.time, 15),
-                    task_id: taskId || null, // Convert empty string to null
-                    notes: block.querySelector('.task-notes')?.value || '',
-                    completed: block.querySelector('.time-block-checkbox')?.checked || false
-                };
-                console.log('Saving block:', blockData);
-                return blockData;
-            }).filter(block => block !== null); // Remove only null blocks
-
-            // Collect flexible time blocks
-            const flexibleBlocks = [...document.querySelectorAll('.flexible-time-block')].map((block, index) => {
-                const taskSelect = block.querySelector('.flexible-task-select');
-                const timeSelect = block.querySelector('.flexible-time-select');
-                const notesInput = block.querySelector('.task-notes');
-                
-                if (taskSelect.value && timeSelect.value) {
-                    return {
-                        task_id: taskSelect.value,
-                        duration_minutes: parseInt(timeSelect.value),
-                        notes: notesInput.value || '',
-                        block_number: index + 1
-                    };
-                }
-                return null;
-            }).filter(block => block !== null);
-
-            const timeBlocks = regularTimeBlocks;
-
-            const rating = document.querySelector('input[name="rating"]:checked')?.value || 0;
-            const brainDump = document.getElementById('brainDump')?.value || '';
-            const ptoHours = document.getElementById('ptoHours')?.value || 0;
-
-            try {
-                const response = await fetch('/api/daily-plan', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        date,
-                        priorities,
-                        time_blocks: timeBlocks,
-                        flexible_blocks: flexibleBlocks,
-                        productivity_rating: rating,
-                        brain_dump: brainDump,
-                        pto_hours: ptoHours
-                    })
-                });
-
-                if (!response.ok) {
-                    const errorData = await response.json();
-                    console.error('Error saving:', errorData.error);
-                    alert(`Save failed: ${errorData.error || "Unknown error"}`);
-                    return;
-                }
-
-                const result = await response.json();
-                if (result.status === 'success') {
-                    updateLastSavedTime();
-                    hasUnsavedChanges = false;
-                    window.hasUnsavedChanges = false;
-                    toggleSaveButton(false);
-                    updateTimeTotals(); // Call updateTimeTotals after successful save
-                }
-
-                return result;
-            } catch (error) {
-                console.error('Save error:', error);
-                alert('Failed to save due to network issues.');
-                throw error;
+            const result = await window.PlanSync.save();
+            if (result && result.status === 'success') {
+                hasUnsavedChanges = !!window.hasUnsavedChanges;
+                toggleSaveButton(hasUnsavedChanges);
+                updateTimeTotals();
             }
+            return result;
         }
         window.saveTimeblockData = saveData;
 
