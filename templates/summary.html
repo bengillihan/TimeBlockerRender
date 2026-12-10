@@ -24,6 +24,85 @@
         </div>
     </div>
 
+    {# ---- Targets: week-to-date, last 7 days, last 30 days. Informational only. ---- #}
+    {% set w = overview.windows %}
+    <div class="row mb-4">
+        <div class="col-md-4 mb-3">
+            <div class="card h-100"><div class="card-body">
+                <div class="text-muted small">Week to date</div>
+                <div class="small text-muted">Mon {{ overview.week_start.strftime('%b %d') }} – {{ overview.today.strftime('%b %d') }}</div>
+                <div class="display-6">{{ w.week_to_date.hours }} <small class="fs-6 text-muted">of ~{{ overview.weekly_target }} h</small></div>
+                <div class="progress" style="height: 6px;"><div class="progress-bar bg-primary" style="width: {{ [w.week_to_date.hours / overview.weekly_target * 100, 100]|min }}%"></div></div>
+            </div></div>
+        </div>
+        <div class="col-md-4 mb-3">
+            <div class="card h-100"><div class="card-body">
+                <div class="text-muted small">Last 7 days</div>
+                <div class="small text-muted">{{ overview.last7_start.strftime('%b %d') }} – {{ overview.today.strftime('%b %d') }} (rolling, not the calendar week)</div>
+                <div class="display-6">{{ w.last_7.hours }} <small class="fs-6 text-muted">of ~{{ overview.weekly_target }} h</small></div>
+                <div class="progress" style="height: 6px;"><div class="progress-bar bg-primary" style="width: {{ [w.last_7.hours / overview.weekly_target * 100, 100]|min }}%"></div></div>
+            </div></div>
+        </div>
+        <div class="col-md-4 mb-3">
+            <div class="card h-100"><div class="card-body">
+                <div class="text-muted small">Last 30 days</div>
+                <div class="small text-muted">{{ overview.last30_start.strftime('%b %d') }} – {{ overview.today.strftime('%b %d') }}</div>
+                <div class="display-6">{{ w.last_30.hours }} <small class="fs-6 text-muted">of ~{{ overview.rolling_target }} h</small></div>
+                <div class="progress" style="height: 6px;"><div class="progress-bar bg-primary" style="width: {{ [w.last_30.hours / overview.rolling_target * 100, 100]|min }}%"></div></div>
+            </div></div>
+        </div>
+    </div>
+    <div class="small text-muted mb-4">
+        {% for key, label in [('week_to_date', 'Week to date'), ('last_7', 'Last 7 days'), ('last_30', 'Last 30 days')] %}
+            <div>
+                <strong>{{ label }}:</strong>
+                {{ w[key].manual_hours }} h logged by hand
+                {% if w[key].imported_hours %} + <span class="fst-italic">{{ w[key].imported_hours }} h imported from RescueTime (estimate)</span>{% endif %}
+                {% if w[key].pto_hours %} &middot; PTO {{ w[key].pto_hours }} h (tracked separately, not included above){% endif %}
+            </div>
+        {% endfor %}
+    </div>
+
+    {% if top_categories %}
+    <div class="row mb-4">
+        <div class="col-md-6 mb-3">
+            <div class="card h-100">
+                <div class="card-header"><h5 class="card-title mb-0">Top categories <small class="text-muted">· {{ days }} days</small></h5></div>
+                <ul class="list-group list-group-flush">
+                    {% for c in top_categories %}
+                    <li class="list-group-item">
+                        <div class="d-flex justify-content-between">
+                            <span><i class="fas fa-square me-1" style="color: {{ c.color }}"></i>{{ c.name }}</span>
+                            <strong>{{ (c.minutes / 60)|round(1) }} h</strong>
+                        </div>
+                        <div class="progress" style="height: 4px;"><div class="progress-bar" style="width: {{ (c.minutes / top_categories[0].minutes * 100)|round(0) }}%; background-color: {{ c.color }}"></div></div>
+                        {% if c.imported_minutes %}<div class="small text-muted fst-italic">includes {{ (c.imported_minutes / 60)|round(1) }} h imported estimate</div>{% endif %}
+                    </li>
+                    {% endfor %}
+                </ul>
+            </div>
+        </div>
+        <div class="col-md-6 mb-3">
+            <div class="card h-100">
+                <div class="card-header"><h5 class="card-title mb-0">What I worked on <small class="text-muted">· project notes, {{ days }} days</small></h5></div>
+                {% if top_notes %}
+                <ul class="list-group list-group-flush">
+                    {% for n in top_notes %}
+                    <li class="list-group-item d-flex justify-content-between align-items-start">
+                        <span>{{ n.note }} <span class="badge" style="background-color: {{ n.color }}">{{ n.category }}</span>
+                            {% if n.imported_minutes %}<span class="badge bg-light text-dark border">est.</span>{% endif %}</span>
+                        <strong class="ms-2">{{ (n.minutes / 60)|round(1) }} h</strong>
+                    </li>
+                    {% endfor %}
+                </ul>
+                {% else %}
+                <div class="card-body text-muted small">No block notes in this period.</div>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+    {% endif %}
+
     {% if total_minutes > 0 %}
     <div class="row">
         <div class="col-md-6 mb-4">

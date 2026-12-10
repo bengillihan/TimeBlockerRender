@@ -120,12 +120,21 @@
     border-radius: 2px;
     border: 1px solid var(--bs-border-color);
     background-color: var(--bs-body-bg);
-    width: 80px; 
+    width: 80px;
+    transition: width 0.15s;
+    text-overflow: ellipsis;
 }
 
 .task-notes:focus {
     outline: none;
     border-color: var(--bs-primary);
+    width: min(340px, 60vw);   /* room for notes up to 200 characters */
+    position: relative;
+    z-index: 5;
+}
+
+.imported-estimate {
+    border-right: 3px dotted #6c757d;   /* imported from RescueTime = estimate */
 }
 
 .time-content.has-task {

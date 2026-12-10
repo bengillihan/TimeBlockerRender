@@ -1,10 +1,13 @@
 from datetime import datetime
+import hashlib
 import secrets
 from flask_login import UserMixin
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import Index
 
 db = SQLAlchemy()
+
+NOTES_MAX_LENGTH = 200
 
 class User(UserMixin, db.Model):
     __tablename__ = 'users'
@@ -21,7 +24,7 @@ class User(UserMixin, db.Model):
     roles = db.relationship('Role', backref='user', lazy=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     last_active = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
-    current_session_id = db.Column(db.String(64), nullable=True)  # Track current active session
+    current_session_id = db.Column(db.String(64), nullable=True)  # LEGACY (unused): kept so existing data is preserved
     
     # Work hour goals
     weekly_work_goal = db.Column(db.Float, default=32.0)  # Weekly work hour goal
@@ -33,20 +36,7 @@ class User(UserMixin, db.Model):
     # Extra blocks preference for overtime/extra work
     extra_blocks = db.Column(db.Integer, default=0)  # Number of 15-min blocks to add after end time
     
-    def generate_new_session(self):
-        """Generate a new session ID and invalidate old sessions"""
-        self.current_session_id = secrets.token_urlsafe(32)
-        db.session.commit()
-        return self.current_session_id
-    
-    def is_session_valid(self, session_id):
-        """Check if the provided session ID matches the current session"""
-        return self.current_session_id == session_id
-    
-    def invalidate_session(self):
-        """Invalidate the current session"""
-        self.current_session_id = None
-        db.session.commit()
+    # NOTE: current_session_id is legacy and no longer used; sessions live in user_session.
 
 # NavLink model removed - simplified navigation
 
@@ -57,6 +47,7 @@ class DailyPlan(db.Model):
     productivity_rating = db.Column(db.Integer)
     brain_dump = db.Column(db.Text)
     pto_hours = db.Column(db.Float, default=0.0)  # PTO hours for the day
+    revision = db.Column(db.Integer, nullable=False, default=0, server_default='0')  # bumped on every write; used for safe saves
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     priorities = db.relationship('Priority', backref='daily_plan', lazy=True)
@@ -76,7 +67,9 @@ class TimeBlock(db.Model):
     end_time = db.Column(db.Time, nullable=False)
     task_id = db.Column(db.Integer, db.ForeignKey('task.id'), nullable=True)
     completed = db.Column(db.Boolean, default=False)
-    notes = db.Column(db.String(15))
+    notes = db.Column(db.String(NOTES_MAX_LENGTH))
+    source = db.Column(db.String(20), nullable=False, default='manual', server_default='manual')  # 'manual' | 'rescuetime'
+    import_key = db.Column(db.String(64), nullable=True)  # provenance of imported blocks
 
 
 class Category(db.Model):
@@ -213,6 +206,37 @@ class DayTemplate(db.Model):
     time_blocks = db.Column(db.JSON, nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     user = db.relationship('User', backref=db.backref('templates', lazy=True))
+
+class UserSession(db.Model):
+    """One row per signed-in browser. Independently expiring and revocable.
+
+    Only a SHA-256 of the random token is stored; the raw token lives in the
+    browser's signed cookie.
+    """
+    __tablename__ = 'user_session'
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    token_hash = db.Column(db.String(64), nullable=False, unique=True)
+    label = db.Column(db.String(200))  # short user-agent summary, for the sessions list
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    last_seen_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    expires_at = db.Column(db.DateTime, nullable=False)       # sliding expiry
+    absolute_expires_at = db.Column(db.DateTime, nullable=False)  # hard cap
+    revoked_at = db.Column(db.DateTime, nullable=True)
+    user = db.relationship('User', backref=db.backref('sessions', lazy=True))
+
+    @staticmethod
+    def hash_token(token):
+        return hashlib.sha256(token.encode('utf-8')).hexdigest()
+
+class ImportExclusion(db.Model):
+    """A personal project name (VS Code workspace / Railway project) the RescueTime import should leave out.
+    Matched case-insensitively as a substring, per user."""
+    __tablename__ = 'import_exclusion'
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    name = db.Column(db.String(100), nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
 # Add indexes for frequently queried fields
 Index('idx_daily_plan_user_date', DailyPlan.user_id, DailyPlan.date)

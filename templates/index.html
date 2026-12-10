@@ -17,6 +17,9 @@
                 <span id="currentTime" class="ms-2 badge bg-dark">12:50</span>
                 <!-- Add save button and last saved timestamp -->
                 <button id="saveButton" class="btn btn-sm btn-primary ms-3">Save</button>
+                <button id="rtImportBtn" type="button" class="btn btn-sm btn-outline-secondary ms-2" data-bs-toggle="modal" data-bs-target="#rtImportModal">
+                    <i class="fas fa-download me-1"></i>Import from RescueTime
+                </button>
                 <small id="lastSaved" class="text-muted ms-3" style="opacity: 0.7;">Last saved: 12:50:57 PM</small>
             </div>
             <div class="d-flex align-items-center gap-3">
@@ -261,7 +264,7 @@
                                 {% set saved_block = time_blocks|selectattr('start_time', 'equalto', current_time)|first %}
                                 <div class="time-block" data-time="{{ current_time }}">
                                     <div class="time-label">{{ current_time }}</div>
-                                    <div class="time-content {% if saved_block and saved_block.task_id %}has-task{% endif %}"
+                                    <div class="time-content {% if saved_block and saved_block.task_id %}has-task{% endif %}{% if saved_block and saved_block.source == 'rescuetime' %} imported-estimate{% endif %}" {% if saved_block and saved_block.source == 'rescuetime' %}title="Imported from RescueTime (estimate)"{% endif %}
                                          {% if saved_block and saved_block.task_id %}
                                          {% set task_category_color = none %}
                                          {% for category in categories %}
@@ -290,7 +293,7 @@
                                         </select>
                                         <input type="text" class="task-notes"
                                                placeholder="Notes..."
-                                               maxlength="15"
+                                               maxlength="{{ notes_max }}"
                                                value="{{ saved_block.notes if saved_block and saved_block.notes else '' }}">
                                         <div class="task-controls">
                                             <button type="button" class="btn btn-sm task-control-btn copy-down" title="Copy task to next block">
@@ -313,7 +316,7 @@
                                     {% set saved_block = time_blocks|selectattr('start_time', 'equalto', current_time)|first %}
                                     <div class="time-block" data-time="{{ current_time }}">
                                         <div class="time-label">{{ current_time }}</div>
-                                        <div class="time-content {% if saved_block and saved_block.task_id %}has-task{% endif %}"
+                                        <div class="time-content {% if saved_block and saved_block.task_id %}has-task{% endif %}{% if saved_block and saved_block.source == 'rescuetime' %} imported-estimate{% endif %}" {% if saved_block and saved_block.source == 'rescuetime' %}title="Imported from RescueTime (estimate)"{% endif %}
                                              {% if saved_block and saved_block.task_id %}
                                              {% set task_category_color = none %}
                                              {% for category in categories %}
@@ -342,7 +345,7 @@
                                             </select>
                                             <input type="text" class="task-notes"
                                                    placeholder="Notes..."
-                                                   maxlength="15"
+                                                   maxlength="{{ notes_max }}"
                                                    value="{{ saved_block.notes if saved_block and saved_block.notes else '' }}">
                                             <div class="task-controls">
                                                 <button type="button" class="btn btn-sm task-control-btn copy-down" title="Copy task to next block">
@@ -368,7 +371,7 @@
                             {% set saved_block = time_blocks|selectattr('start_time', 'equalto', current_time)|first %}
                             <div class="time-block extra-block" data-time="{{ current_time }}">
                                 <div class="time-label">{{ loop.index }}</div>
-                                <div class="time-content {% if saved_block and saved_block.task_id %}has-task{% endif %}"
+                                <div class="time-content {% if saved_block and saved_block.task_id %}has-task{% endif %}{% if saved_block and saved_block.source == 'rescuetime' %} imported-estimate{% endif %}" {% if saved_block and saved_block.source == 'rescuetime' %}title="Imported from RescueTime (estimate)"{% endif %}
                                      {% if saved_block and saved_block.task_id %}
                                      {% set task_category_color = none %}
                                      {% for category in categories %}
@@ -397,7 +400,7 @@
                                     </select>
                                     <input type="text" class="task-notes"
                                            placeholder="Notes..."
-                                           maxlength="15"
+                                           maxlength="{{ notes_max }}"
                                            value="{{ saved_block.notes if saved_block and saved_block.notes else '' }}">
                                     <div class="task-controls">
                                         <button type="button" class="btn btn-sm task-control-btn copy-down" title="Copy task to next block">
@@ -427,6 +430,45 @@
     </div>
 </div>
 
+
+<script type="application/json" id="plan-init">{{ plan_snapshot|tojson }}</script>
+
+<!-- RescueTime import (preview first; fills blank slots only) -->
+<div class="modal fade" id="rtImportModal" tabindex="-1" aria-labelledby="rtImportLabel" aria-hidden="true">
+    <div class="modal-dialog modal-xl">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="rtImportLabel"><i class="fas fa-download me-2"></i>Import from RescueTime <small class="text-muted">(estimates, Pacific time)</small></h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <div class="d-flex flex-wrap align-items-end gap-3 mb-3">
+                    <div><label class="form-label mb-0 small" for="rtDate">Day</label>
+                        <input type="date" id="rtDate" class="form-control form-control-sm"></div>
+                    <button type="button" id="rtPreviewBtn" class="btn btn-sm btn-primary" {% if not rescuetime_configured %}title="RESCUETIME_API_KEY is not set on the server; use a CSV export instead"{% endif %}>Preview</button>
+                    <div><label class="form-label mb-0 small" for="rtCsv">…or a RescueTime CSV export</label>
+                        <input type="file" id="rtCsv" accept=".csv,text/csv" class="form-control form-control-sm"></div>
+                </div>
+                <p class="small text-muted mb-2">Only blank slots are filled; existing entries are never changed. A 15-minute block counts only if more than 7½ minutes of it was APS work. Nothing is written until you click Apply.</p>
+                <div class="border rounded p-2 mb-3 small">
+                    <strong>Personal projects</strong> (VS Code workspaces / Railway projects left out of the import):
+                    <span id="rtPersonalList" class="ms-1"></span>
+                    <span class="d-inline-flex gap-1 ms-2 align-items-center">
+                        <input type="text" id="rtPersonalName" class="form-control form-control-sm" style="width: 180px;" placeholder="project name" maxlength="100">
+                        <button type="button" id="rtPersonalAdd" class="btn btn-sm btn-outline-secondary">Add</button>
+                    </span>
+                </div>
+                <div id="rtMessage" class="alert d-none py-2"></div>
+                <div id="rtResults"></div>
+            </div>
+            <div class="modal-footer">
+                <span id="rtSummary" class="me-auto small text-muted"></span>
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+                <button type="button" id="rtApplyBtn" class="btn btn-success" disabled>Apply selected</button>
+            </div>
+        </div>
+    </div>
+</div>
 
 <!-- Recovery Modal (Bootstrap) -->
 <div class="modal fade" id="recoveryModal" tabindex="-1" aria-labelledby="recoveryModalLabel" aria-hidden="true">
@@ -533,7 +575,9 @@
 {% endblock %}
 
 {% block scripts %}
+<script src="{{ url_for('static', filename='js/plan-sync.js') }}"></script>
 <script src="{{ url_for('static', filename='js/timeblock.js') }}"></script>
+<script src="{{ url_for('static', filename='js/rescuetime-import.js') }}"></script>
 <script>
 window.userDayEndTime = '{{ current_user.day_end_time.strftime("%H:%M") if current_user.day_end_time else "16:30" }}';
 window.userDaySplitTime = '{{ current_user.day_split_time.strftime("%H:%M") if current_user.day_split_time else "12:00" }}';
