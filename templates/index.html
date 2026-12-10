@@ -450,6 +450,14 @@
                         <input type="file" id="rtCsv" accept=".csv,text/csv" class="form-control form-control-sm"></div>
                 </div>
                 <p class="small text-muted mb-2">Only blank slots are filled; existing entries are never changed. A 15-minute block counts only if more than 7½ minutes of it was APS work. Nothing is written until you click Apply.</p>
+                <div class="border rounded p-2 mb-3 small">
+                    <strong>Personal projects</strong> (VS Code workspaces / Railway projects left out of the import):
+                    <span id="rtPersonalList" class="ms-1"></span>
+                    <span class="d-inline-flex gap-1 ms-2 align-items-center">
+                        <input type="text" id="rtPersonalName" class="form-control form-control-sm" style="width: 180px;" placeholder="project name" maxlength="100">
+                        <button type="button" id="rtPersonalAdd" class="btn btn-sm btn-outline-secondary">Add</button>
+                    </span>
+                </div>
                 <div id="rtMessage" class="alert d-none py-2"></div>
                 <div id="rtResults"></div>
             </div>

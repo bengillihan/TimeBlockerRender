@@ -2,7 +2,6 @@ import os, sys
 os.environ.setdefault('DATABASE_URL', os.environ.get('TEST_DATABASE_URL', 'postgresql://test@localhost:54329/tbtest'))
 os.environ['SESSION_SECRET'] = 'test-secret'
 os.environ.pop('RAILWAY_ENVIRONMENT_NAME', None)
-os.environ['RESCUETIME_PERSONAL_PROJECTS'] = 'synthetic-personal,my-hobby'
 os.environ['RESCUETIME_ACCOUNT_TZ'] = 'America/Los_Angeles'
 os.environ.pop('RESCUETIME_API_KEY', None)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

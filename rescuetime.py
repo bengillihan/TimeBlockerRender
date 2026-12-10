@@ -29,7 +29,7 @@ from datetime import date as date_cls, datetime, timedelta
 import pytz
 import requests
 
-from models import db, DailyPlan, TimeBlock, Task, Category, NOTES_MAX_LENGTH
+from models import db, DailyPlan, TimeBlock, Task, Category, ImportExclusion, NOTES_MAX_LENGTH
 import plan_sync
 
 logger = logging.getLogger(__name__)
@@ -51,8 +51,23 @@ def account_tz():
     return pytz.timezone(os.environ.get('RESCUETIME_ACCOUNT_TZ', 'America/Los_Angeles'))
 
 
-def _csv_env(name):
-    return [x.strip().lower() for x in os.environ.get(name, '').split(',') if x.strip()]
+MIN_EXCLUSION_LEN = 3   # a 1-2 character term would match almost everything
+
+
+def personal_terms(user_id):
+    return [e.name.strip().lower() for e in ImportExclusion.query.filter_by(user_id=user_id).all()]
+
+
+def add_exclusion(user_id, name):
+    name = ' '.join((name or '').split())[:100]
+    if len(name) < MIN_EXCLUSION_LEN:
+        raise ImportError_(f'Use at least {MIN_EXCLUSION_LEN} characters so the name is specific.')
+    if name.lower() in personal_terms(user_id):
+        return None
+    row = ImportExclusion(user_id=user_id, name=name)
+    db.session.add(row)
+    db.session.commit()
+    return row
 
 
 # ----------------------------------------------------------------------------- fetching
@@ -172,13 +187,12 @@ def railway_project(document):
     return '' if first.lower() in GENERIC_RAILWAY_TITLES else first
 
 
-def _is_personal(*texts):
-    terms = _csv_env('RESCUETIME_PERSONAL_PROJECTS')
+def _is_personal(terms, *texts):
     blob = ' '.join(t.lower() for t in texts if t)
     return any(t in blob for t in terms)
 
 
-def classify(activity, document=''):
+def classify(activity, document='', personal=()):
     """-> dict(decision='aps'|'excluded'|'flagged', hint, label, reason).
     hint is a keyword used to pick the matching APS task; label becomes the short project note."""
     a, d = (activity or '').strip().lower(), (document or '').strip().lower()
@@ -202,13 +216,13 @@ def classify(activity, document=''):
         if not ws:
             return dict(decision='flagged', hint='vs code', label='VS Code',
                         reason='VS Code: workspace/repo not identified')
-        if _is_personal(ws):
+        if _is_personal(personal, ws):
             return dict(decision='excluded', reason=f'VS Code workspace "{ws}" is a known personal project')
         return dict(decision='aps', hint='vs code', label=f'VS Code: {ws}', reason='VS Code (usually APS)')
 
     if 'railway' in a or 'railway' in d:
         proj = railway_project(document)
-        if proj and _is_personal(proj, document):
+        if proj and _is_personal(personal, proj, document):
             return dict(decision='excluded', reason=f'Railway project "{proj}" is a known personal project')
         if not proj:
             return dict(decision='flagged', hint='railway', label='Railway',
@@ -252,6 +266,7 @@ def build_preview(user_id, day, headers, rows):
                                db.or_(Task.is_template.is_(False), Task.is_template.is_(None)))
              .join(Category, Task.category_id == Category.id).all())
     default_task = _default_aps_task(tasks)
+    personal = personal_terms(user_id)
     task_by_id = {t.id: t for t in tasks}
 
     plan = DailyPlan.query.filter_by(user_id=user_id, date=day).order_by(DailyPlan.id).first()
@@ -260,7 +275,7 @@ def build_preview(user_id, day, headers, rows):
     slots = {}
     excluded = defaultdict(lambda: {'seconds': 0.0, 'reason': ''})
     for e in entries:
-        c = classify(e['activity'], e['document'])
+        c = classify(e['activity'], e['document'], personal)
         start = e['start']
         key = f"{start.hour:02d}:{(start.minute // 15) * 15:02d}"
         if c['decision'] == 'excluded':
@@ -332,6 +347,7 @@ def build_preview(user_id, day, headers, rows):
         'left_out': sorted(({'name': k, 'minutes': round(v['seconds'] / 60, 1), 'reason': v['reason']}
                             for k, v in excluded.items()), key=lambda x: -x['minutes'])[:25],
         'notes': notes,
+        'personal_projects': sorted(personal),
         'tasks': [{'id': t.id, 'title': t.title, 'category': t.category.name}
                   for t in sorted(tasks, key=lambda t: (t.category.name, t.title)) if not t.completed],
     }

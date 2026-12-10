@@ -1005,6 +1005,32 @@ def rescuetime_apply():
         return jsonify({'success': False, 'error': 'Import failed.'}), 500
 
 
+@app.route('/api/import/rescuetime/personal-projects', methods=['GET', 'POST'])
+@login_required
+def rescuetime_personal_projects():
+    """The user's own list of personal project names the import should leave out."""
+    from models import ImportExclusion
+    if request.method == 'POST':
+        try:
+            rescuetime.add_exclusion(current_user.id, (request.get_json(silent=True) or {}).get('name'))
+        except rescuetime.ImportError_ as e:
+            return jsonify({'success': False, 'error': str(e)}), 400
+    rows = ImportExclusion.query.filter_by(user_id=current_user.id).order_by(ImportExclusion.name).all()
+    return jsonify({'success': True, 'projects': [{'id': r.id, 'name': r.name} for r in rows]})
+
+
+@app.route('/api/import/rescuetime/personal-projects/<int:exclusion_id>', methods=['DELETE'])
+@login_required
+def rescuetime_delete_personal_project(exclusion_id):
+    from models import ImportExclusion
+    row = ImportExclusion.query.filter_by(id=exclusion_id, user_id=current_user.id).first()
+    if not row:
+        return jsonify({'success': False, 'error': 'Not found'}), 404
+    db.session.delete(row)
+    db.session.commit()
+    return jsonify({'success': True})
+
+
 # ---------------------------------------------------------------- sessions (per-browser, revocable)
 
 @app.route('/api/sessions', methods=['GET'])

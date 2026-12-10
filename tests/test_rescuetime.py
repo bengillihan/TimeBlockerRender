@@ -46,7 +46,7 @@ def apply(c, prev, task):
     ('youtube.com', 'cats', 'excluded'),
 ])
 def test_classification(act, doc, decision):
-    assert classify(act, doc)['decision'] == decision
+    assert classify(act, doc, ['synthetic-personal', 'my-hobby'])['decision'] == decision
 
 
 # ---------- threshold, label, rounding ----------
@@ -250,3 +250,29 @@ def test_preview_writes_nothing(app, seed):
     c = login(app, seed['me'])
     preview(c, aps_day())
     assert DailyPlan.query.count() == 0 and TimeBlock.query.count() == 0
+
+
+# ---------- personal projects are managed in the app, per user ----------
+def test_personal_projects_crud_validation_and_isolation(app, seed):
+    me, other = login(app, seed['me']), login(app, seed['other'])
+    r = me.post('/api/import/rescuetime/personal-projects', json={'name': '  my-hobby '})
+    assert [p['name'] for p in r.get_json()['projects']] == ['my-hobby']
+    assert len(me.post('/api/import/rescuetime/personal-projects', json={'name': 'MY-HOBBY'}).get_json()['projects']) == 1  # no dupes
+    assert me.post('/api/import/rescuetime/personal-projects', json={'name': 'ab'}).status_code == 400                       # too broad
+    assert other.get('/api/import/rescuetime/personal-projects').get_json()['projects'] == []                              # per user
+    pid = r.get_json()['projects'][0]['id']
+    assert other.delete(f'/api/import/rescuetime/personal-projects/{pid}').status_code == 404
+    assert me.delete(f'/api/import/rescuetime/personal-projects/{pid}').status_code == 200
+    assert me.get('/api/import/rescuetime/personal-projects').get_json()['projects'] == []
+
+
+def test_preview_uses_saved_personal_projects(app, seed):
+    c = login(app, seed['me'])
+    rows = rt_rows(D, [(t, 300, 'Visual Studio Code', 'a.py — hobby-site — Visual Studio Code') for t in ('09:00', '09:05', '09:10')])
+    assert preview(c, rows)['slots'][0]['notes'] == 'VS Code: hobby-site'          # unknown project: APS by default
+    c.post('/api/import/rescuetime/personal-projects', json={'name': 'hobby-site'})
+    p = preview(c, rows)
+    assert p['slots'] == [] and p['personal_projects'] == ['hobby-site']
+    assert 'personal project' in p['left_out'][0]['reason']
+    # another user's list does not leak
+    o = login(app, seed['other']); assert preview(o, rows)['personal_projects'] == []

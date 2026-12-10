@@ -229,6 +229,15 @@ class UserSession(db.Model):
     def hash_token(token):
         return hashlib.sha256(token.encode('utf-8')).hexdigest()
 
+class ImportExclusion(db.Model):
+    """A personal project name (VS Code workspace / Railway project) the RescueTime import should leave out.
+    Matched case-insensitively as a substring, per user."""
+    __tablename__ = 'import_exclusion'
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    name = db.Column(db.String(100), nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
 # Add indexes for frequently queried fields
 Index('idx_daily_plan_user_date', DailyPlan.user_id, DailyPlan.date)
 Index('idx_task_user_completed', Task.user_id, Task.completed)

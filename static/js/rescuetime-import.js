@@ -18,6 +18,32 @@
         preview = null;
     });
 
+    async function personalCall(method, url, body) {
+        const r = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+        const d = await r.json();
+        if (!d.success && d.error) msg(d.error, 'warning');
+        return d;
+    }
+    function renderPersonal(projects) {
+        const box = $('rtPersonalList'); box.textContent = '';
+        if (!projects.length) box.appendChild(el('em', 'text-muted', 'none yet'));
+        projects.forEach(p => {
+            const chip = el('span', 'badge bg-secondary me-1', p.name + ' ');
+            const x = el('a', 'text-white text-decoration-none', '×'); x.href = '#'; x.title = 'Stop excluding this project';
+            x.onclick = async e => { e.preventDefault(); await personalCall('DELETE', `/api/import/rescuetime/personal-projects/${p.id}`);
+                loadPersonal(); };
+            chip.appendChild(x); box.appendChild(chip);
+        });
+    }
+    async function loadPersonal() { const d = await personalCall('GET', '/api/import/rescuetime/personal-projects'); if (d.projects) renderPersonal(d.projects); }
+    async function addPersonal(name) {
+        const d = await personalCall('POST', '/api/import/rescuetime/personal-projects', { name });
+        if (d.projects) { renderPersonal(d.projects); $('rtPersonalName').value = ''; return true; }
+        return false;
+    }
+    $('rtPersonalAdd').addEventListener('click', async () => { if (await addPersonal($('rtPersonalName').value)) msg('Saved. Preview again to apply it.', 'info'); });
+    $('rtImportModal').addEventListener('show.bs.modal', loadPersonal);
+
     $('rtPreviewBtn').addEventListener('click', async () => {
         msg('Loading…');
         $('rtResults').textContent = ''; $('rtApplyBtn').disabled = true;
@@ -61,6 +87,18 @@
             `first ${preview.first_timestamp || '—'}, last ${preview.last_timestamp || '—'}.`);
         root.appendChild(tzNote);
         (preview.notes || []).forEach(n => root.appendChild(el('div', 'alert alert-warning py-1 small', n)));
+
+        const found = new Set();
+        preview.ranges.forEach(r => (r.notes || '').split('; ').forEach(n => { const m = n.match(/^(?:VS Code|Railway): (.+)$/); if (m) found.add(m[1]); }));
+        if (found.size) {
+            const line = el('div', 'small mb-2', 'Projects in this preview: ');
+            found.forEach(name => {
+                const b = el('button', 'btn btn-sm btn-outline-secondary py-0 me-1', `${name} — mark personal`); b.type = 'button';
+                b.onclick = async () => { if (await addPersonal(name)) $('rtPreviewBtn').click(); };
+                line.appendChild(b);
+            });
+            root.appendChild(line);
+        }
 
         const table = el('table', 'table table-sm align-middle');
         const head = el('thead'); const hr = el('tr');
