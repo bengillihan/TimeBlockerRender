@@ -144,7 +144,7 @@ function updateAnalyticsCards(analytics) {
 
 function displayTasks(tasks) {
     const tbody = document.getElementById('tasks-tbody');
-    tbody.innerHTML = '';
+    tbody.replaceChildren();
     
     tasks.forEach(task => {
         const row = createTaskRow(task);
@@ -152,80 +152,101 @@ function displayTasks(tasks) {
     });
 }
 
+// Build the dashboard from DOM nodes so task data is never parsed as HTML.
+function taskElement(tag, className = '', text = '') {
+    const element = document.createElement(tag);
+    element.className = className;
+    element.textContent = text;
+    return element;
+}
+
+function categoryBadge(task) {
+    const badge = taskElement('span', 'badge', task.category_name);
+    badge.style.backgroundColor = sanitizeColor(task.category_color);
+    badge.style.color = 'white';
+    return badge;
+}
+
+function priorityBadge(task) {
+    return taskElement('span', `badge bg-${sanitizeCssClass(task.priority_color)}`,
+        task.priority.toUpperCase());
+}
+
+function statusBadge(task) {
+    return taskElement('span', `badge bg-${sanitizeCssClass(task.status_color)}`,
+        task.status.replace('_', ' ').toUpperCase());
+}
+
+function tagBadges(tags) {
+    return tags.map(tag => taskElement('span', 'badge bg-secondary me-1', tag));
+}
+
+function taskProgress(task) {
+    const progress = Number(task.progress_percentage);
+    return Number.isFinite(progress) ? Math.min(100, Math.max(0, progress)) : 0;
+}
+
 function createTaskRow(task) {
-    const row = document.createElement('tr');
-    if (task.is_overdue) {
-        row.classList.add('table-danger');
+    const row = taskElement('tr', task.is_overdue ? 'table-danger' : '');
+    const titleCell = taskElement('td');
+    const titleWrapper = taskElement('div', 'd-flex align-items-center');
+    const titleBody = taskElement('div');
+    titleBody.append(taskElement('h6', 'mb-0', task.title),
+        taskElement('small', 'text-muted', task.description || ''));
+    if (task.tags && task.tags.length) {
+        const tagGroup = taskElement('div', 'mt-1');
+        tagGroup.append(...tagBadges(task.tags));
+        titleBody.append(tagGroup);
     }
-    
-    const dueDateFormatted = task.due_date ? 
-        new Date(task.due_date).toLocaleDateString() : '-';
-    
-    const progressBar = `
-        <div class="progress" style="height: 20px;">
-            <div class="progress-bar bg-${task.status_color}" 
-                 role="progressbar" 
-                 style="width: ${task.progress_percentage}%"
-                 aria-valuenow="${task.progress_percentage}" 
-                 aria-valuemin="0" 
-                 aria-valuemax="100">
-                ${task.progress_percentage}%
-            </div>
-        </div>
-    `;
-    
-    row.innerHTML = `
-        <td>
-            <div class="d-flex align-items-center">
-                <div>
-                    <h6 class="mb-0">${escapeHtml(task.title)}</h6>
-                    <small class="text-muted">${escapeHtml(task.description || '')}</small>
-                    ${task.tags && task.tags.length > 0 ? 
-                        '<div class="mt-1">' + task.tags.map(tag => 
-                            `<span class="badge bg-secondary me-1">${escapeHtml(tag)}</span>`
-                        ).join('') + '</div>' : ''}
-                </div>
-            </div>
-        </td>
-        <td>
-            <span class="badge" style="background-color: ${sanitizeColor(task.category_color)}; color: white;">
-                ${escapeHtml(task.category_name)}
-            </span>
-        </td>
-        <td>
-            ${task.role_name ? 
-                `<span class="badge bg-info">${escapeHtml(task.role_name)}</span>` : 
-                '<span class="text-muted">-</span>'}
-        </td>
-        <td>
-            <span class="badge bg-${sanitizeCssClass(task.priority_color)}">
-                ${escapeHtml(task.priority.toUpperCase())}
-            </span>
-        </td>
-        <td>
-            <span class="badge bg-${sanitizeCssClass(task.status_color)}">
-                ${escapeHtml(task.status.replace('_', ' ').toUpperCase())}
-            </span>
-        </td>
-        <td style="width: 120px;">
-            ${progressBar}
-        </td>
-        <td>
-            ${dueDateFormatted}
-            ${task.is_overdue ? '<i class="fas fa-exclamation-triangle text-danger ms-1"></i>' : ''}
-        </td>
-        <td>
-            <div class="btn-group btn-group-sm">
-                <button class="btn btn-outline-primary" onclick="viewTaskDetails(${task.id})" title="View Details">
-                    <i class="fas fa-eye"></i>
-                </button>
-                <button class="btn btn-outline-success" onclick="toggleTaskComplete(${task.id}, ${!task.completed})" title="${task.completed ? 'Mark Incomplete' : 'Mark Complete'}">
-                    <i class="fas fa-${task.completed ? 'undo' : 'check'}"></i>
-                </button>
-            </div>
-        </td>
-    `;
-    
+    titleWrapper.append(titleBody);
+    titleCell.append(titleWrapper);
+
+    const categoryCell = taskElement('td');
+    categoryCell.append(categoryBadge(task));
+    const roleCell = taskElement('td');
+    roleCell.append(task.role_name ? taskElement('span', 'badge bg-info', task.role_name)
+        : taskElement('span', 'text-muted', '-'));
+    const priorityCell = taskElement('td');
+    priorityCell.append(priorityBadge(task));
+    const statusCell = taskElement('td');
+    statusCell.append(statusBadge(task));
+
+    const percentage = taskProgress(task);
+    const progressCell = taskElement('td');
+    progressCell.style.width = '120px';
+    const progress = taskElement('div', 'progress');
+    progress.style.height = '20px';
+    const bar = taskElement('div', `progress-bar bg-${sanitizeCssClass(task.status_color)}`,
+        `${percentage}%`);
+    bar.style.width = `${percentage}%`;
+    bar.setAttribute('role', 'progressbar');
+    bar.setAttribute('aria-valuenow', String(percentage));
+    bar.setAttribute('aria-valuemin', '0');
+    bar.setAttribute('aria-valuemax', '100');
+    progress.append(bar);
+    progressCell.append(progress);
+
+    const dueCell = taskElement('td', '', task.due_date
+        ? new Date(task.due_date).toLocaleDateString() : '-');
+    if (task.is_overdue) {
+        dueCell.append(taskElement('i', 'fas fa-exclamation-triangle text-danger ms-1'));
+    }
+
+    const actionCell = taskElement('td');
+    const buttons = taskElement('div', 'btn-group btn-group-sm');
+    const viewButton = taskElement('button', 'btn btn-outline-primary');
+    viewButton.type = 'button';
+    viewButton.title = 'View Details';
+    viewButton.append(taskElement('i', 'fas fa-eye'));
+    viewButton.addEventListener('click', () => viewTaskDetails(task.id));
+    const completeButton = taskElement('button', 'btn btn-outline-success');
+    completeButton.type = 'button';
+    completeButton.title = task.completed ? 'Mark Incomplete' : 'Mark Complete';
+    completeButton.append(taskElement('i', task.completed ? 'fas fa-undo' : 'fas fa-check'));
+    completeButton.addEventListener('click', () => toggleTaskComplete(task.id, !task.completed));
+    buttons.append(viewButton, completeButton);
+    actionCell.append(buttons);
+    row.append(titleCell, categoryCell, roleCell, priorityCell, statusCell, progressCell, dueCell, actionCell);
     return row;
 }
 
@@ -396,52 +417,13 @@ async function viewTaskDetails(taskId) {
     
     // Update task info
     const taskInfoContent = document.getElementById('task-info-content');
-    taskInfoContent.innerHTML = `
-        <div class="row">
-            <div class="col-md-6">
-                <p><strong>Description:</strong> ${escapeHtml(task.description || 'No description')}</p>
-                <p><strong>Category:</strong> 
-                    <span class="badge" style="background-color: ${sanitizeColor(task.category_color)}; color: white;">
-                        ${escapeHtml(task.category_name)}
-                    </span>
-                </p>
-                <p><strong>Priority:</strong> 
-                    <span class="badge bg-${sanitizeCssClass(task.priority_color)}">
-                        ${escapeHtml(task.priority.toUpperCase())}
-                    </span>
-                </p>
-                <p><strong>Status:</strong> 
-                    <span class="badge bg-${sanitizeCssClass(task.status_color)}">
-                        ${escapeHtml(task.status.replace('_', ' ').toUpperCase())}
-                    </span>
-                </p>
-            </div>
-            <div class="col-md-6">
-                <p><strong>Role:</strong> ${escapeHtml(task.role_name || 'None assigned')}</p>
-                <p><strong>Due Date:</strong> ${task.due_date ? new Date(task.due_date).toLocaleDateString() : 'No due date'}</p>
-                <p><strong>Created:</strong> ${new Date(task.created_at).toLocaleDateString()}</p>
-                <p><strong>Tags:</strong> 
-                    ${task.tags && task.tags.length > 0 ? 
-                        task.tags.map(tag => `<span class="badge bg-secondary me-1">${escapeHtml(tag)}</span>`).join('') : 
-                        'No tags'}
-                </p>
-            </div>
-        </div>
-        ${task.notes ? `
-        <div class="row mt-3">
-            <div class="col-12">
-                <p><strong>Notes:</strong></p>
-                <div class="p-2 bg-light rounded">${escapeHtml(task.notes)}</div>
-            </div>
-        </div>
-        ` : ''}
-    `;
-    
+    taskInfoContent.replaceChildren(...taskInfoRows(task));
+
     // Update progress slider
     const progressSlider = document.getElementById('progress-slider');
     const progressValue = document.getElementById('progress-value');
-    progressSlider.value = task.progress_percentage;
-    progressValue.textContent = task.progress_percentage;
+    progressSlider.value = taskProgress(task);
+    progressValue.textContent = taskProgress(task);
     
     // Update time tracking
     document.getElementById('estimated-time').textContent = task.estimated_minutes ? (task.estimated_minutes / 60).toFixed(1) : '-';
@@ -456,6 +438,49 @@ async function viewTaskDetails(taskId) {
     modal.show();
 }
 
+function taskInfoLine(label, ...values) {
+    const line = taskElement('p');
+    line.append(taskElement('strong', '', `${label}:`), ' ', ...values);
+    return line;
+}
+
+function taskInfoRows(task) {
+    const info = taskElement('div', 'row');
+    const left = taskElement('div', 'col-md-6');
+    const right = taskElement('div', 'col-md-6');
+    left.append(
+        taskInfoLine('Description', task.description || 'No description'),
+        taskInfoLine('Category', categoryBadge(task)),
+        taskInfoLine('Priority', priorityBadge(task)),
+        taskInfoLine('Status', statusBadge(task))
+    );
+    right.append(
+        taskInfoLine('Role', task.role_name || 'None assigned'),
+        taskInfoLine('Due Date', task.due_date ? new Date(task.due_date).toLocaleDateString() : 'No due date'),
+        taskInfoLine('Created', new Date(task.created_at).toLocaleDateString()),
+        taskInfoLine('Tags', ...(task.tags && task.tags.length ? tagBadges(task.tags) : ['No tags']))
+    );
+    info.append(left, right);
+    if (!task.notes) return [info];
+    const notes = taskElement('div', 'row mt-3');
+    const notesColumn = taskElement('div', 'col-12');
+    notesColumn.append(taskInfoLine('Notes'), taskElement('div', 'p-2 bg-light rounded', task.notes));
+    notes.append(notesColumn);
+    return [info, notes];
+}
+
+function taskCommentRows(comments) {
+    if (comments.length === 0) {
+        return [taskElement('p', 'text-muted', 'No comments yet.')];
+    }
+    return comments.map(comment => {
+        const row = taskElement('div', 'mb-2 p-2 bg-light rounded');
+        row.append(taskElement('small', 'text-muted', new Date(comment.created_at).toLocaleDateString()),
+            taskElement('p', 'mb-0', comment.content));
+        return row;
+    });
+}
+
 async function loadTaskComments(taskId) {
     try {
         const response = await fetch(`/api/tasks/${taskId}/comments`);
@@ -463,16 +488,7 @@ async function loadTaskComments(taskId) {
             const comments = await response.json();
             const commentsList = document.getElementById('comments-list');
             
-            if (comments.length === 0) {
-                commentsList.innerHTML = '<p class="text-muted">No comments yet.</p>';
-            } else {
-                commentsList.innerHTML = comments.map(comment => `
-                    <div class="mb-2 p-2 bg-light rounded">
-                        <small class="text-muted">${new Date(comment.created_at).toLocaleDateString()}</small>
-                        <p class="mb-0">${escapeHtml(comment.content)}</p>
-                    </div>
-                `).join('');
-            }
+            commentsList.replaceChildren(...taskCommentRows(comments));
         }
     } catch (error) {
         console.error('Error loading comments:', error);
@@ -616,21 +632,15 @@ function showAlert(message, type) {
     }, 5000);
 }
 
-function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
-}
-
 function sanitizeColor(color) {
-    if (/^[a-zA-Z0-9#(),.\s%-]+$/.test(color)) {
+    if (typeof color === 'string' && /^[a-zA-Z0-9#(),.\s%-]+$/.test(color)) {
         return color;
     }
     return '#6c757d';
 }
 
 function sanitizeCssClass(cls) {
-    if (/^[a-zA-Z0-9_-]+$/.test(cls)) {
+    if (typeof cls === 'string' && /^[a-zA-Z0-9_-]+$/.test(cls)) {
         return cls;
     }
     return 'secondary';
