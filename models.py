@@ -238,6 +238,15 @@ class ImportExclusion(db.Model):
     name = db.Column(db.String(100), nullable=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
+class ImportRun(db.Model):
+    """One automatic RescueTime import per user and day, so deleted or edited blocks are not re-added."""
+    __tablename__ = 'import_run'
+    __table_args__ = (db.UniqueConstraint('user_id', 'date'),)
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False)
+    date = db.Column(db.Date, nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
 # Add indexes for frequently queried fields
 Index('idx_daily_plan_user_date', DailyPlan.user_id, DailyPlan.date)
 Index('idx_task_user_completed', Task.user_id, Task.completed)

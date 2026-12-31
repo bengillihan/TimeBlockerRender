@@ -35,11 +35,15 @@ def apply(c, prev, task):
     ('Sage Intacct', '', 'aps'), ('sage', '', 'aps'), ('Message Center', '', 'excluded'),   # \bsage\b, not "Message"
     ('Microsoft Outlook', 'Inbox', 'aps'),
     ('outlook.office.com', 'Inbox - Safari', 'excluded'),     # Outlook in Safari = CCFW
-    ('outlook.office.com', 'Inbox', 'flagged'),               # can't tell -> flag, never guess
-    ('Outlook', 'Inbox', 'flagged'),
+    ('outlook.office.com', 'Inbox', 'aps'), ('outlook.cloud.microsoft', '', 'aps'),
+    ('youtube.com', 'market outlook', 'excluded'),
+    ('MS Excel', '', 'aps'), ('Microsoft Word', '', 'aps'), ('wordpress.com', '', 'excluded'),
+    ('Notion', '', 'aps'), ('Microsoft Teams', '', 'aps'), ('Parallels Client', '', 'aps'),
+    ('financials.aps.work', '', 'aps'), ('maps.work', '', 'excluded'),
+    ('chatgpt.com', '', 'aps'), ('gemini.com', '', 'excluded'),
     ('Visual Studio Code', 'app.py — timeblocker — Visual Studio Code', 'aps'),
     ('Visual Studio Code', 'app.py — synthetic-personal — Visual Studio Code', 'excluded'),
-    ('Visual Studio Code', '', 'flagged'),
+    ('Visual Studio Code', '', 'aps'),
     ('railway.com', 'aps-portal | Railway', 'aps'),
     ('railway.com', 'my-hobby | Railway', 'excluded'),
     ('railway.com', 'Dashboard | Railway', 'flagged'),
@@ -79,11 +83,11 @@ def test_personal_and_ambiguous_left_out_and_not_applied(app, seed):
 
 def test_flagged_not_selected_by_default_and_not_counted_as_proposed(app, seed):
     c = login(app, seed['me'])
-    rows = rt_rows(D, [(t, 300, 'Outlook', 'Inbox') for t in ('09:00', '09:05', '09:10')])
+    rows = rt_rows(D, [(t, 300, 'railway.com', 'Dashboard | Railway') for t in ('09:00', '09:05', '09:10')])
     p = preview(c, rows)
     s = p['slots'][0]
     assert s['status'] == 'flagged' and not s['default_selected'] and p['summary']['proposed_blocks'] == 0
-    assert 'desktop' in s['reasons'][0]
+    assert 'project not identified' in s['reasons'][0]
 
 
 def test_overlapping_activity_counted_once(app, seed):

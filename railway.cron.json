@@ -1,0 +1,8 @@
+{
+  "$schema": "https://railway.app/railway.schema.json",
+  "deploy": {
+    "startCommand": "python auto_import.py",
+    "cronSchedule": "0 10 * * *",
+    "restartPolicyType": "NEVER"
+  }
+}

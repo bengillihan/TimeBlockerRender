@@ -184,6 +184,8 @@ def is_noise_404(path, user_agent=''):
 
 from google_auth import google_auth
 app.register_blueprint(google_auth)
+from telegram_bot import telegram
+app.register_blueprint(telegram)
 
 # Set session to permanent but with defined lifetime
 @app.before_request
