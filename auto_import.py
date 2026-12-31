@@ -1,10 +1,11 @@
-"""Nightly job: import yesterday's RescueTime work into one user's planner.
+"""Daily job: import yesterday's RescueTime work into one user's planner, then report it on Telegram.
 
     python auto_import.py            # yesterday (Pacific)
     python auto_import.py --days 3   # also catch up the two days before
 
 RESCUETIME_API_KEY holds one person's data, so RESCUETIME_AUTO_USER_EMAIL must name the one
-account to import into.
+account to import into. The report is sent when TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_CHAT_ID
+are set.
 """
 import argparse
 import os
@@ -14,6 +15,7 @@ from datetime import datetime, timedelta
 from app import app
 from models import User
 import rescuetime
+import telegram_bot
 
 
 def main():
@@ -36,9 +38,19 @@ def main():
             except rescuetime.ImportError_ as e:
                 failed = True
                 print(f'{day}: failed: {e}')
-                continue
-            print(f"{day}: {result['status']}, {len(result.get('created', []))} blocks, "
-                  f"{result.get('unplaced', 0)} did not fit in Extra Time")
+                result, problem = {}, f'RescueTime import failed: {e}'
+            else:
+                problem = 'RescueTime has no data for this day yet.' if result['status'] == 'no_data' else None
+                print(f"{day}: {result['status']}, {len(result.get('created', []))} blocks, "
+                      f"{result.get('unplaced', 0)} did not fit in Extra Time")
+            if n == 1:                                    # report once, after any catch-up days
+                posted = len(result['created']) if 'created' in result else None
+                try:
+                    telegram_bot.send_message(telegram_bot.report_text(
+                        user.id, day, posted, result.get('unposted_minutes', 0), problem))
+                except RuntimeError as e:
+                    failed = True
+                    print(e)
     sys.exit(1 if failed else 0)
 
 

@@ -523,4 +523,6 @@ def auto_import(user_id, day, headers, rows):
     except plan_sync.RevisionConflict:
         db.session.rollback()
         raise ImportError_('The day changed while importing; nothing was written.')
-    return {'status': 'imported', 'created': [w[0] for w in writes], 'unplaced': unplaced}
+    leftover = max(0.0, pool - pooled * SLOT_SECONDS)     # short bursts that did not make a block
+    return {'status': 'imported', 'created': [w[0] for w in writes], 'unplaced': unplaced,
+            'unposted_minutes': round(leftover / 60) + unplaced * 15}

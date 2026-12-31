@@ -17,6 +17,7 @@ import re
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 
+import requests
 from flask import Blueprint, jsonify, request
 
 from models import db, DailyPlan, TimeBlock, Task, Category, User, NOTES_MAX_LENGTH
@@ -26,9 +27,9 @@ import rescuetime
 logger = logging.getLogger(__name__)
 telegram = Blueprint('telegram', __name__)
 
-HELP = ('Send "summary" for your hours, or add time like this:\n'
+HELP = ('Send "summary" for your APS hours, or add time like this:\n'
         '  APS meeting 11am-noon today\n'
-        '  QuickBase admin from 1 to 2:30pm yesterday')
+        '  work from 1 to 2:30pm yesterday')
 
 _TIME = r'(noon|midnight|\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?)'
 RANGE_RE = re.compile(rf'(?<![\d/:-])(?:from\s+)?{_TIME}\s*(?:-|–|—|\bto\b|\buntil\b|\btill?\b)\s*{_TIME}(?![\d/:-])', re.I)
@@ -142,7 +143,7 @@ def pick_task(user_id, description):
     in_category = [t for t in tasks if said(t.category.name) and t.category.name.lower() != 'work']
     if in_category:
         return max(in_category, key=usage)
-    return rescuetime._default_aps_task(tasks) if said('aps') else None
+    return rescuetime._default_aps_task(tasks) if said('aps') or said('work') else None
 
 
 # ----------------------------------------------------------------------------- writing
@@ -198,35 +199,72 @@ def add_time(user_id, day, start, end, task, note):
     return result
 
 
-# ----------------------------------------------------------------------------- summary
+# ----------------------------------------------------------------------------- daily report
 
-def summary_text(user_id, today=None):
-    today = today or today_pacific()
+PREFIX = 'Hours: '           # the chat is shared with other updates
+APS_CATEGORY = 'work'        # APS hours are the "Work" category
+MONTHS = ('Jan.', 'Feb.', 'Mar.', 'Apr.', 'May', 'June', 'July', 'Aug.', 'Sept.', 'Oct.', 'Nov.', 'Dec.')
+
+
+def _duration(minutes):
+    h, m = divmod(int(round(minutes)), 60)
+    return f'{h}h {m}m' if h and m else f'{m}m' if m else f'{h}h'
+
+
+def report_text(user_id, day=None, posted=None, unposted=0, problem=None):
+    """Hours for `day` and the 7 and 30 days ending on it, against the targets on the summary page."""
+    from app import WEEKLY_TARGET_HOURS, ROLLING_30_TARGET_HOURS
+    day = day or today_pacific()
     rows = (db.session.query(DailyPlan.date, Category.name, TimeBlock.source)
             .join(TimeBlock, TimeBlock.daily_plan_id == DailyPlan.id)
             .join(Task, Task.id == TimeBlock.task_id)
             .join(Category, Category.id == Task.category_id)
             .filter(DailyPlan.user_id == user_id, Task.user_id == user_id,
-                    DailyPlan.date > today - timedelta(days=30), DailyPlan.date <= today).all())
-    out = []
-    for title, days in ((f'Today ({today:%a %b %-d})', 1), ('Last 7 days', 7), ('Last 30 days', 30)):
-        first = today - timedelta(days=days - 1)
-        categories, estimated = defaultdict(int), 0
-        for d, category, source in rows:
-            if d >= first:
-                categories[category] += 15
-                estimated += 15 if source == 'rescuetime' else 0
-        pto = db.session.query(db.func.coalesce(db.func.sum(DailyPlan.pto_hours), 0)).filter(
-            DailyPlan.user_id == user_id, DailyPlan.date >= first, DailyPlan.date <= today).scalar()
-        line = f'{title}: {sum(categories.values()) / 60:.2f} h'
-        if estimated:
-            line += f' ({estimated / 60:.2f} h estimated from RescueTime)'
-        if pto:
-            line += f', plus {float(pto):.2f} h PTO'
-        out.append(line)
-        out += [f'   {name}: {minutes / 60:.2f} h'
-                for name, minutes in sorted(categories.items(), key=lambda kv: -kv[1])]
-    return '\n'.join(out)
+                    db.func.lower(Category.name) == APS_CATEGORY,
+                    DailyPlan.date > day - timedelta(days=30), DailyPlan.date <= day).all())
+
+    today_minutes = 15 * sum(1 for d, _c, _s in rows if d == day)
+    category = next((c for d, c, _s in rows if d == day), '')
+    today_line = (f'- Today: {_duration(today_minutes)} ({category}).' if today_minutes
+                  else '- Today: no APS time posted.')
+
+    out = [f'APS hours — {MONTHS[day.month - 1]} {day.day}', today_line]
+    totals, estimated = [], 0
+    for days, target in ((7, WEEKLY_TARGET_HOURS), (30, ROLLING_30_TARGET_HOURS)):
+        first = day - timedelta(days=days - 1)
+        worked = 15 * sum(1 for d, _c, _s in rows if d >= first)
+        estimated = 15 * sum(1 for d, _c, source in rows if d >= first and source == 'rescuetime')
+        pto = 60 * float(db.session.query(db.func.coalesce(db.func.sum(DailyPlan.pto_hours), 0)).filter(
+            DailyPlan.user_id == user_id, DailyPlan.date >= first, DailyPlan.date <= day).scalar() or 0)
+        totals.append(worked + pto)
+        out.append(f'- Last {days} days: {_duration(worked)} worked + {_duration(pto)} PTO/holiday = '
+                   f'{_duration(worked + pto)} / {target}h.')
+
+    if estimated:
+        out.append(f'{_duration(estimated)} of the 30-day work is estimated from RescueTime.')
+    if unposted:
+        out.append(f'About {_duration(unposted)} of APS activity was not posted. Including it, the totals are '
+                   f'{_duration(totals[0] + unposted)} and {_duration(totals[1] + unposted)}.')
+    if problem:
+        out.append(problem)
+    elif posted is not None:
+        out.append(f'Posted {_duration(posted * 15)} from RescueTime. No changes to existing time or PTO.')
+    return PREFIX + '\n'.join(out)
+
+
+def send_message(text):
+    """Push a message to the owner's chat. Used by the scheduled job; needs TELEGRAM_BOT_TOKEN."""
+    token, chat = os.environ.get('TELEGRAM_BOT_TOKEN'), os.environ.get('TELEGRAM_ALLOWED_CHAT_ID')
+    if not (token and chat):
+        return False
+    try:
+        r = requests.post(f'https://api.telegram.org/bot{token}/sendMessage', timeout=30,
+                          json={'chat_id': chat, 'text': text[:4000]})
+    except requests.RequestException as e:
+        raise RuntimeError(f'Telegram send failed ({type(e).__name__})') from None   # the URL holds the token
+    if not r.ok:
+        raise RuntimeError(f'Telegram send failed (HTTP {r.status_code})')
+    return True
 
 
 # ----------------------------------------------------------------------------- webhook
@@ -236,7 +274,7 @@ def reply_to(user_id, text):
     if re.fullmatch(r'/?(summary|hours|today|week|month|status)(@\w+)?\??', text, re.I) \
             \
             or (re.search(r'\b(summary|how many hours)\b', text, re.I) and not RANGE_RE.search(text)):
-        return summary_text(user_id)
+        return report_text(user_id)
     try:
         entry = parse_entry(text)
         if entry is None:
@@ -244,16 +282,16 @@ def reply_to(user_id, text):
         day, start, end, description = entry
         task = pick_task(user_id, description)
         if task is None:
-            names = sorted({t.title for t in Task.query.filter(Task.user_id == user_id, Task.completed.isnot(True))})
-            return ('Nothing added: I could not tell which task that was. Send it again with one of these '
-                    'names:\n' + '\n'.join(names[:40]))
+            names = sorted(c.name for c in Category.query.filter_by(user_id=user_id))
+            return ('Nothing added: I could not tell what that was. Send it again saying APS, or one of these '
+                    'categories: ' + ', '.join(names) + '.')
         r = add_time(user_id, day, start, end, task, description or task.title)
     except (ParseError, plan_sync.SaveError) as e:
         return f'Nothing added: {e}'
     except plan_sync.RevisionConflict:
         db.session.rollback()
         return 'Nothing added: that day changed while I was saving. Send it again.'
-    out = [f'{day:%a %b %-d}, {_hhmm(start)}-{_hhmm(end)} ({task.title}): added {r["added"] * 15 / 60:.2f} h.']
+    out = [f'{day:%a %b %-d}, {_hhmm(start)}-{_hhmm(end)} ({task.category.name}): added {r["added"] * 15 / 60:.2f} h.']
     if r['already']:
         out.append(f'{r["already"] * 15 / 60:.2f} h was already logged by this message.')
     if r['kept']:
@@ -276,12 +314,11 @@ def webhook():
         return jsonify({})
 
     def answer(body):
+        body = body if body.startswith(PREFIX) else PREFIX + body
         return jsonify({'method': 'sendMessage', 'chat_id': chat['id'], 'text': body[:4000]})
 
     allowed = os.environ.get('TELEGRAM_ALLOWED_CHAT_ID', '').strip()
-    if not allowed:                                  # first-time setup only: nothing is read or written
-        return answer(f'Set TELEGRAM_ALLOWED_CHAT_ID to {chat.get("id")} to finish setup.')
-    if str(chat.get('id')) != allowed:
+    if not allowed or str(chat.get('id')) != allowed:  # anyone else gets silence
         return jsonify({})
     email = os.environ.get('TELEGRAM_USER_EMAIL', '').strip().lower()
     user = User.query.filter(db.func.lower(User.email) == email).first() if email else None

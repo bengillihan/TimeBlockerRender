@@ -22,7 +22,8 @@ def main():
         if current and current != url and '--force' not in sys.argv:
             sys.exit('This bot already sends its messages somewhere else. Use a new bot, or add --force.')
         r = requests.post(api + 'setWebhook', timeout=30,
-                          json={'url': url, 'secret_token': secret, 'allowed_updates': ['message']}).json()
+                          json={'url': url, 'secret_token': secret, 'allowed_updates': ['message'],
+                                'drop_pending_updates': True}).json()
     except (requests.RequestException, KeyError, ValueError) as e:
         sys.exit(f'Could not talk to Telegram ({type(e).__name__}). Check the token.')  # never print the URL
     print('Webhook set.' if r.get('ok') else f"Telegram refused: {r.get('description')}")

@@ -3,7 +3,7 @@ from datetime import date, time
 import pytest
 
 from conftest import login
-from models import db, TimeBlock, User
+from models import db, DailyPlan, TimeBlock, User
 import telegram_bot as bot
 
 TODAY = date(2026, 12, 31)   # a Thursday
@@ -53,7 +53,8 @@ def test_meeting_is_added_once_and_shows_in_summary(chat, seed):
     assert 'added 0.00 h' in chat(text).get_json()['text']
     assert TimeBlock.query.count() == 4 and {b.task_id for b in TimeBlock.query} == {seed['aps']}
     out = chat('summary').get_json()['text']
-    assert out.count('1.00 h') >= 3 and 'Last 30 days' in out
+    assert out.startswith('Hours: APS hours') and 'Today: 1h (Work).' in out
+    assert 'Last 30 days: 1h worked + 0h PTO/holiday = 1h / 130h.' in out
 
 
 def test_typed_entries_kept_and_estimates_replaced(chat, seed):
@@ -82,3 +83,35 @@ def test_only_the_owner_can_use_it(chat):
     assert chat('APS 11-12', secret='wrong').status_code == 404
     assert chat('summary', chat_id=7).get_json() == {}
     assert TimeBlock.query.count() == 0
+
+
+def test_daily_report_counts_work_and_pto_only(chat, seed):
+    chat('APS 9-11 12/30'); chat('Home stuff 1-2 12/30')
+    plan = DailyPlan.query.filter_by(date=date(2026, 12, 30)).one()
+    plan.pto_hours = 6; db.session.commit()
+    out = bot.report_text(seed['me'], date(2026, 12, 30), posted=2, unposted=10)
+    assert out.splitlines()[0] == 'Hours: APS hours — Dec. 30'
+    assert 'Last 7 days: 2h worked + 6h PTO/holiday = 8h / 30h.' in out
+    assert 'totals are 8h 10m and 8h 10m' in out and 'Posted 30m' in out
+
+
+def test_send_failure_never_exposes_the_token(monkeypatch):
+    monkeypatch.setenv('TELEGRAM_BOT_TOKEN', 'SECRET-TOKEN'); monkeypatch.setenv('TELEGRAM_ALLOWED_CHAT_ID', '42')
+    def boom(url, **kw):
+        raise bot.requests.ConnectionError(url)
+    monkeypatch.setattr(bot.requests, 'post', boom)
+    with pytest.raises(RuntimeError) as e:
+        bot.send_message('hi')
+    assert 'SECRET-TOKEN' not in str(e.value)
+
+
+def test_replies_are_prefixed_and_never_name_tasks(chat):
+    for text in ('APS 11-12', 'summary', 'dentist 2-3pm', 'hello'):
+        reply = chat(text).get_json()['text']
+        assert reply.startswith('Hours: ')
+        assert not any(name in reply for name in ('APS general', 'QuickBase admin', 'Home stuff'))
+
+
+def test_silent_when_no_chat_is_configured(chat, monkeypatch):
+    monkeypatch.delenv('TELEGRAM_ALLOWED_CHAT_ID')
+    assert chat('summary').get_json() == {}

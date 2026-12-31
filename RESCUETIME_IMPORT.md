@@ -20,7 +20,7 @@
 - Same rule for each quarter hour. The shorter pieces are **added up for the day** and fill Extra Time slots, as does work outside your day's start and end. Quarter hours you already filled are not counted again.
 - Work that does not fit in Extra Time is not added; the job log says how many blocks. Raise "extra blocks" in settings (maximum 20).
 - Each day is imported once (`import_run` table), so blocks you delete or edit are not re-added.
-- Setup: add a second Railway service from this repo, set its config file path to `/railway.cron.json` (runs 10:00 UTC), give it the web service's variables plus `RESCUETIME_AUTO_USER_EMAIL` (the account to import into).
+- Setup: add a second Railway service from this repo, set its config file path to `/railway.cron.json` (runs 14:00 UTC, 6 a.m. Pacific in winter), give it the web service's variables plus `RESCUETIME_AUTO_USER_EMAIL` (the account to import into). For the daily Telegram report also give it `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_CHAT_ID`.
 - Catch up missed days: `python auto_import.py --days 3`.
 
 ## Source
