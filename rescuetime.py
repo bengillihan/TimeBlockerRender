@@ -24,12 +24,12 @@ import logging
 import os
 import re
 from collections import defaultdict
-from datetime import date as date_cls, datetime, timedelta
+from datetime import datetime, time, timedelta
 
 import pytz
 import requests
 
-from models import db, DailyPlan, TimeBlock, Task, Category, ImportExclusion, NOTES_MAX_LENGTH
+from models import db, DailyPlan, TimeBlock, Task, Category, ImportExclusion, ImportRun, User, NOTES_MAX_LENGTH
 import plan_sync
 
 logger = logging.getLogger(__name__)
@@ -171,6 +171,16 @@ def normalize_rows(headers, rows, day):
 
 VSCODE_APPS = {'visual studio code', 'code', 'vs code', 'vscode', 'code - insiders', 'code.exe'}
 OUTLOOK_DESKTOP = {'microsoft outlook', 'outlook.exe', 'outlook (classic)', 'new outlook', 'olk', 'olk.exe'}
+OFFICE_APPS = {
+    'ms excel': 'Excel', 'microsoft excel': 'Excel', 'excel': 'Excel', 'excel.exe': 'Excel',
+    'excel.cloud.microsoft': 'Excel',
+    'ms word': 'Word', 'microsoft word': 'Word', 'word': 'Word', 'winword': 'Word', 'winword.exe': 'Word',
+    'word.cloud.microsoft': 'Word',
+    'notion': 'Notion', 'notion.so': 'Notion', 'app.notion.com': 'Notion',
+    'microsoft teams': 'Teams', 'ms teams': 'Teams', 'teams': 'Teams', 'teams.microsoft.com': 'Teams',
+    'teams.cloud.microsoft': 'Teams', 'teams.live.com': 'Teams',
+}
+AI_SHARE = 0.5   # half of ChatGPT / Claude / Gemini time is counted as work
 GENERIC_RAILWAY_TITLES = {'', 'railway', 'dashboard', 'login', 'log in', 'new project', 'account',
                           'settings', 'projects', 'new', 'home', 'sign in'}
 
@@ -192,33 +202,50 @@ def _is_personal(terms, *texts):
     return any(t in blob for t in terms)
 
 
+def _ai_name(a):
+    if a.startswith('chatgpt') or a == 'chat.openai.com':
+        return 'ChatGPT'
+    if a.startswith('claude'):
+        return 'Claude'
+    if a in ('gemini', 'google gemini', 'gemini.google.com'):   # not gemini.com, the exchange
+        return 'Gemini'
+    return ''
+
+
 def classify(activity, document='', personal=()):
     """-> dict(decision='aps'|'excluded'|'flagged', hint, label, reason).
     hint is a keyword used to pick the matching APS task; label becomes the short project note."""
     a, d = (activity or '').strip().lower(), (document or '').strip().lower()
     both = f'{a} {d}'
 
+    if a == 'aps.work' or a.endswith('.aps.work'):
+        return dict(decision='aps', hint='', label=a, reason='aps.work sites are always APS')
+    ai = _ai_name(a)
+    if ai:   # matched on the app/site only, so a chat title cannot turn it into full-time work
+        return dict(decision='aps', hint='', label=ai, weight=AI_SHARE, reason=f'{ai}: half counted as work')
+
     if 'quickbase' in both:
         return dict(decision='aps', hint='quickbase', label='QuickBase', reason='QuickBase is always APS')
     if re.search(r'\bsage\b', both):
         return dict(decision='aps', hint='sage', label='Sage', reason='Sage is always APS')
 
-    if 'outlook' in both:
+    # App/site only: a page merely titled "... outlook" is not the mail program.
+    if 'outlook' in a:
         if 'safari' in both:
             return dict(decision='excluded', reason='Outlook in Safari is CCFW, not APS')
-        if a in OUTLOOK_DESKTOP:
-            return dict(decision='aps', hint='outlook', label='Outlook', reason='Outlook desktop app is always APS')
-        return dict(decision='flagged', hint='outlook', label='Outlook',
-                    reason="Outlook: RescueTime doesn't say whether this is the desktop app (APS) or Safari (CCFW)")
+        return dict(decision='aps', hint='outlook', label='Outlook', reason='Outlook is APS')
+    if a in OFFICE_APPS:
+        return dict(decision='aps', hint='', label=OFFICE_APPS[a], reason=f'{OFFICE_APPS[a]} is APS')
+    if a.startswith('parallels'):
+        return dict(decision='aps', hint='', label='Parallels', reason='Parallels is APS')
 
     if a in VSCODE_APPS or 'visual studio code' in d:
         ws = vscode_workspace(document)
         if not ws:
-            return dict(decision='flagged', hint='vs code', label='VS Code',
-                        reason='VS Code: workspace/repo not identified')
+            return dict(decision='aps', hint='vs code', label='VS Code', reason='VS Code is APS')
         if _is_personal(personal, ws):
             return dict(decision='excluded', reason=f'VS Code workspace "{ws}" is a known personal project')
-        return dict(decision='aps', hint='vs code', label=f'VS Code: {ws}', reason='VS Code (usually APS)')
+        return dict(decision='aps', hint='vs code', label=f'VS Code: {ws}', reason='VS Code is APS')
 
     if 'railway' in a or 'railway' in d:
         proj = railway_project(document)
@@ -237,9 +264,10 @@ def classify(activity, document='', personal=()):
 def resolve_task(tasks, hint, default_task):
     h = (hint or '').lower()
     if h:
-        for t in tasks:
-            if h in (t.title or '').lower():
-                return t
+        for word in (h, 'email') if h == 'outlook' else (h,):
+            for t in tasks:
+                if word in (t.title or '').lower():
+                    return t
     return default_task
 
 
@@ -247,6 +275,9 @@ def _default_aps_task(tasks):
     """Most-used task whose title mentions APS, else most-used task in a 'Work' category."""
     def usage(t):
         return (t.usage_count or 0, t.last_used or datetime.min)
+    general = [t for t in tasks if 'other aps' in (t.title or '').lower() and not t.completed]
+    if general:          # a catch-all beats a specific one such as "APS Meeting"
+        return max(general, key=usage)
     aps = [t for t in tasks if 'aps' in (t.title or '').lower() and not t.completed]
     if aps:
         return max(aps, key=usage)
@@ -260,18 +291,13 @@ def _fmt(t):
     return t.strftime('%H:%M')
 
 
-def build_preview(user_id, day, headers, rows):
-    entries, notes = normalize_rows(headers, rows, day)
+def _aggregate(user_id, entries):
+    """-> (slots by 'HH:MM', left-out apps, usable tasks, saved personal terms)."""
     tasks = (Task.query.filter(Task.user_id == user_id,
                                db.or_(Task.is_template.is_(False), Task.is_template.is_(None)))
              .join(Category, Task.category_id == Category.id).all())
     default_task = _default_aps_task(tasks)
     personal = personal_terms(user_id)
-    task_by_id = {t.id: t for t in tasks}
-
-    plan = DailyPlan.query.filter_by(user_id=user_id, date=day).order_by(DailyPlan.id).first()
-    existing = plan_sync.slots_by_time(plan)
-
     slots = {}
     excluded = defaultdict(lambda: {'seconds': 0.0, 'reason': ''})
     for e in entries:
@@ -285,20 +311,33 @@ def build_preview(user_id, day, headers, rows):
         s = slots.setdefault(key, {'aps': 0.0, 'flagged': 0.0, 'tasks': defaultdict(float),
                                    'labels': defaultdict(float), 'reasons': set()})
         bucket = 'aps' if c['decision'] == 'aps' else 'flagged'
-        s[bucket] += e['seconds']
-        s['labels'][c['label']] += e['seconds']
+        secs = e['seconds'] * c.get('weight', 1)
+        s[bucket] += secs
+        s['labels'][c['label']] += secs
         if c['decision'] == 'flagged':
             s['reasons'].add(c['reason'])
         task = resolve_task(tasks, c.get('hint'), default_task)
-        s['tasks'][task.id if task else None] += e['seconds']
+        s['tasks'][task.id if task else None] += secs
+
+    for s in slots.values():
+        total = s['aps'] + s['flagged']
+        if total > SLOT_SECONDS:   # e.g. the repeated 01:00 hour on a daylight-saving fall-back day
+            f = SLOT_SECONDS / total
+            s['aps'] *= f; s['flagged'] *= f
+    return slots, excluded, tasks, personal
+
+
+def build_preview(user_id, day, headers, rows):
+    entries, notes = normalize_rows(headers, rows, day)
+    slots, excluded, tasks, personal = _aggregate(user_id, entries)
+    task_by_id = {t.id: t for t in tasks}
+    plan = DailyPlan.query.filter_by(user_id=user_id, date=day).order_by(DailyPlan.id).first()
+    existing = plan_sync.slots_by_time(plan)
 
     out, below = [], 0.0
     for key in sorted(slots):
         s = slots[key]
         total = s['aps'] + s['flagged']
-        if total > SLOT_SECONDS:   # e.g. the repeated 01:00 hour on a daylight-saving fall-back day
-            f = SLOT_SECONDS / total
-            s['aps'] *= f; s['flagged'] *= f; total = SLOT_SECONDS
         if total <= MIN_APS_SECONDS:  # strictly more than 7.5 minutes
             below += total
             continue
@@ -400,3 +439,90 @@ def apply_import(user_id, day, items):
         except plan_sync.RevisionConflict:
             db.session.rollback()  # someone saved in between; re-read slots and re-check blanks
     raise plan_sync.SaveError('The day changed while importing; nothing was written. Preview again.', 409)
+
+
+# ----------------------------------------------------------------------------- automatic daily import
+
+def _grid(user):
+    """-> (main-grid slot keys, extra-time slot keys), matching what templates/index.html draws."""
+    start = user.day_start_time or time(7, 0)
+    end = user.day_end_time or time(16, 30)
+    end_min = end.hour * 60 + end.minute
+    hhmm = lambda m: f'{m // 60:02d}:{m % 60:02d}'
+    main = {hhmm(m) for m in range(start.hour * 60, end_min + 1, 15)}
+    extra = [hhmm(m) for m in (end_min + 15 * i for i in range(1, (user.extra_blocks or 0) + 1)) if m < 24 * 60]
+    return main, extra
+
+
+def auto_import(user_id, day, headers, rows):
+    """Import one finished day without review. Runs at most once per user and day.
+
+    A quarter hour with more than 7.5 minutes of work fills its own slot. The shorter pieces are
+    added up for the day and fill Extra Time slots, as does work outside the visible day.
+    Only blank slots are written. Flagged (uncertain) time is never counted.
+    """
+    if ImportRun.query.filter_by(user_id=user_id, date=day).first():
+        return {'status': 'already_run'}
+    entries, _ = normalize_rows(headers, rows, day)
+    if not entries:
+        return {'status': 'no_data'}          # not marked: RescueTime may not have synced yet
+    slots = _aggregate(user_id, entries)[0]
+    main, extra = _grid(db.session.get(User, user_id))
+    plan = plan_sync.get_or_create_plan(user_id, day)
+    existing = plan_sync.slots_by_time(plan)
+
+    def blank(key):
+        return plan_sync._is_blank(plan_sync.block_state(existing.get(key)))
+
+    def top(counter):
+        return max(counter, key=counter.get) if counter else None
+
+    def labels(counter):
+        return '; '.join(sorted(counter, key=lambda k: -counter[k])[:3])
+
+    writes, outside = [], []                  # writes: (slot, task_id, note)
+    pool, pool_tasks, pool_labels = 0.0, defaultdict(float), defaultdict(float)
+    for key in sorted(slots):
+        s = slots[key]
+        if key in main and not blank(key):
+            continue                          # already logged: do not count it a second time
+        if s['aps'] > MIN_APS_SECONDS:
+            if key in main:
+                writes.append((key, top(s['tasks']), labels(s['labels'])))
+            else:
+                outside.append((top(s['tasks']), labels(s['labels'])))
+        elif s['aps'] > 0:
+            pool += s['aps']
+            for tid, secs in s['tasks'].items():
+                pool_tasks[tid] += secs
+            for label, secs in s['labels'].items():
+                pool_labels[label] += secs
+
+    pooled = int(pool // SLOT_SECONDS) + (pool % SLOT_SECONDS > MIN_APS_SECONDS)
+    wanted = outside + [(top(pool_tasks), 'Short bursts: ' + labels(pool_labels))] * pooled
+    free = [k for k in extra if blank(k)]
+    writes += [(k, tid, note) for k, (tid, note) in zip(free, wanted)]
+    unplaced = max(0, len(wanted) - len(free))
+
+    if any(tid is None for _, tid, _ in writes):
+        db.session.rollback()
+        raise ImportError_('No APS or Work task to assign imported time to.')
+    for key, tid, note in writes:
+        row = existing.get(key)
+        if row is None:
+            t = plan_sync.parse_hhmm(key)
+            row = TimeBlock(daily_plan_id=plan.id, start_time=t, end_time=plan_sync.add_slot(t))
+            db.session.add(row)
+        row.task_id, row.notes, row.completed = tid, note[:MAX_NOTE], False
+        row.source, row.import_key = 'rescuetime', import_key(day, key)
+    db.session.add(ImportRun(user_id=user_id, date=day))
+    try:
+        if writes:
+            plan_sync.bump_revision(plan, plan.revision or 0)
+        db.session.commit()
+    except plan_sync.RevisionConflict:
+        db.session.rollback()
+        raise ImportError_('The day changed while importing; nothing was written.')
+    leftover = max(0.0, pool - pooled * SLOT_SECONDS)     # short bursts that did not make a block
+    return {'status': 'imported', 'created': [w[0] for w in writes], 'unplaced': unplaced,
+            'unposted_minutes': round(leftover / 60) + unplaced * 15}

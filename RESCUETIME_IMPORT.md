@@ -6,12 +6,25 @@
 - Personal projects are managed **in the app** (Import dialog -> "Personal projects", or the "mark personal" buttons in a preview), stored per user. Names match case-insensitively as substrings; minimum 3 characters.
 - The app migrates the schema itself at startup (additive only): `daily_plan.revision`, `time_block.source/import_key`, `time_block.notes` widened 15 -> 200, new `user_session` table. `users.current_session_id` is kept but unused.
 
-## Import behaviour
-- Source: Analytic Data API, `perspective=interval`, finest resolution (5-minute buckets), with window titles when the plan allows (falls back to activity-only). The Daily Summary feed is not used (daily totals only). A CSV export of the same report can be uploaded instead.
-- A 15-minute block is proposed only if **more than 7.5 minutes** of it was APS work; label = APS task with the most seconds in the block. Buckets are capped at 5 minutes, exact duplicate rows count once.
-- Rules: QuickBase, Sage, desktop Outlook = APS. VS Code / Railway = APS unless the workspace/project is in your personal-projects list; unidentifiable ones are flagged (unchecked). Outlook in Safari = CCFW (excluded); Outlook that can't be told apart is flagged. Everything else is left out and listed.
-- Only blank slots are written; existing entries are never changed; re-running adds nothing. Imported blocks are marked as estimates (`source = rescuetime`) until you edit them.
-- Not verified against the live API (no key used): exact column headers, the `interval`/`resolution_time` parameter name, and whether window titles are available on your plan.
+## What counts as APS work
+- Outlook (desktop or web; Outlook in Safari is CCFW and left out), Excel, Word, Notion, Teams, Parallels, VS Code, QuickBase, Sage and every `aps.work` site.
+- Half of ChatGPT, Claude and Gemini time.
+- Railway, unless the project is unidentified (flagged) or personal.
+- VS Code and Railway projects in your personal-projects list are left out, as is everything not listed here (including Gmail and Google Docs/Sheets).
+- Task: Outlook goes to an Email task, QuickBase and Sage to their own, everything else to "Other APS Work".
+
+## Manual import (the dialog)
+- A 15-minute block is proposed only if **more than 7.5 minutes** of it was work. Only blank slots are written; re-running adds nothing. Imported blocks are marked as estimates (`source = rescuetime`) until you edit them.
+
+## Automatic nightly import
+- Same rule for each quarter hour. The shorter pieces are **added up for the day** and fill Extra Time slots, as does work outside your day's start and end. Quarter hours you already filled are not counted again.
+- Work that does not fit in Extra Time is not added; the job log says how many blocks. Raise "extra blocks" in settings (maximum 20).
+- Each day is imported once (`import_run` table), so blocks you delete or edit are not re-added.
+- Setup: add a second Railway service from this repo, set its config file path to `/railway.cron.json` (runs 14:00 UTC, 6 a.m. Pacific in winter), give it the web service's variables plus `RESCUETIME_AUTO_USER_EMAIL` (the account to import into). For the daily Telegram report also give it `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_CHAT_ID`.
+- Catch up missed days: `python auto_import.py --days 3`.
+
+## Source
+Analytic Data API, `perspective=interval`, 5-minute buckets with window titles. Checked against the live API on 2026-12-31: the request, column names and window titles work. The timestamp time zone is still an assumption.
 
 ## Tests
 `pip install -r requirements.txt pytest`, point `TEST_DATABASE_URL` at a scratch Postgres, then `cd tests && pytest` and `node --test tests/js/plan-sync.test.js`.
